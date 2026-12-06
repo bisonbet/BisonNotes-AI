@@ -123,6 +123,37 @@ final class ListDetailSplitColumnTests: XCTestCase {
     }
 }
 
+/// The list rebuilds its close action, and the summary detail rebuilds its
+/// export action, on every render. SwiftUI must see a rebuilt value as
+/// unchanged, or the scene's `@FocusedValue` and the detail re-render each
+/// other forever: on iOS 27 that replaced an open menu continuously, and the
+/// Summary Prompt picker ignored every tap.
+@MainActor
+final class DetailRenderLoopIdentityTests: XCTestCase {
+    func testARebuiltCloseActionForTheSameListIsUnchanged() {
+        var closes = 0
+        let first = EmbeddedDetailClose(id: "summaries") { closes += 1 }
+        let rebuilt = EmbeddedDetailClose(id: "summaries") { closes += 10 }
+        XCTAssertEqual(first, rebuilt)
+        XCTAssertNotEqual(first, EmbeddedDetailClose(id: "transcripts") {})
+
+        rebuilt()
+        XCTAssertEqual(closes, 10, "Equality must not change which action runs")
+    }
+
+    func testARebuiltExportActionForTheSameSummaryIsUnchanged() {
+        let summaryID = UUID()
+        var exports = 0
+        let first = SummaryExportAction(summaryID: summaryID) { exports += 1 }
+        let rebuilt = SummaryExportAction(summaryID: summaryID) { exports += 1 }
+        XCTAssertEqual(first, rebuilt)
+        XCTAssertNotEqual(first, SummaryExportAction(summaryID: UUID()) {})
+
+        rebuilt.perform()
+        XCTAssertEqual(exports, 1)
+    }
+}
+
 /// Record, the player and Setup lay out around iPhone Duo's fold, and show
 /// their secondary content only where ArrangementView really put it.
 @MainActor
