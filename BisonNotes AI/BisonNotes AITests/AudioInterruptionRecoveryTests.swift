@@ -564,6 +564,65 @@ final class AudioInterruptionRecoveryTests: XCTestCase {
         XCTAssertEqual(coordinator.phase, .stoppedOrRecovered)
     }
 
+    /// A second interruption can begin and end while a continuation awaits its
+    /// recorder or the exclusive-session category change. `.ended` clears
+    /// `isInInterruption`, so the recovery fence alone still passes, and the
+    /// continuation returned `.recovered` — which makes the coordinator discard
+    /// the retained `.ended` request and leaves the recording interrupted with
+    /// nothing left to restart it. The interruption epoch must catch it.
+    func testContinuationYieldsToAnInterruptionThatBeganAndEndedDuringItsAwait() async {
+        let viewModel = AudioRecorderViewModel(audioSessionManager: EnhancedAudioSessionManager())
+        let sessionID = UUID()
+        let recordingURL = URL(fileURLWithPath: "/tmp/recording.m4a").standardizedFileURL
+        viewModel.recordingSessionID = sessionID
+        viewModel.recoveryCoordinator.beginRecordingSession(sessionID)
+        viewModel.recordingIntentActive = true
+        viewModel.isRecording = true
+        viewModel.recordingURL = recordingURL
+        viewModel.recordingState = .recording
+
+        let gate = RecoveryGate()
+        let active = AudioRecoveryRequest(
+            recordingSessionID: sessionID,
+            trigger: .interruptionEnded,
+            recordingURL: recordingURL
+        )
+        _ = viewModel.recoveryCoordinator.request(active) { _ in
+            await gate.wait()
+            return .cancelled
+        }
+        let epoch = viewModel.recorderStartupInterruptionEpoch
+        XCTAssertTrue(viewModel.continuationStillOwnsRecovery(active, sinceInterruptionEpoch: epoch))
+
+        viewModel.handleAudioInterruption(type: .began, shouldResume: false)
+        XCTAssertFalse(
+            viewModel.continuationStillOwnsRecovery(active, sinceInterruptionEpoch: epoch),
+            "An interruption in progress supersedes the continuation"
+        )
+        viewModel.handleAudioInterruption(type: .ended, shouldResume: true)
+        for _ in 0..<50 where viewModel.recoveryCoordinator.coalescedRequestCount == 0 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            viewModel.recoveryCoordinator.coalescedRequestCount, 1,
+            "The ended interruption's request is held behind the active recovery"
+        )
+        XCTAssertTrue(
+            viewModel.isCurrentAudioRecovery(active),
+            "The fence alone cannot see an interruption that has already ended"
+        )
+        XCTAssertFalse(
+            viewModel.continuationStillOwnsRecovery(active, sinceInterruptionEpoch: epoch),
+            "The epoch still shows the interruption, so the continuation yields with .cancelled"
+        )
+
+        // Stop here: the held request would run the real recovery pipeline.
+        viewModel.recoveryCoordinator.cancel(reason: "test complete")
+        gate.release()
+        viewModel.stopInterruptionWatchdog()
+    }
+
     func testUnexpectedBackgroundStopIsNeverRetainedAsAFollowUp() async {
         let coordinator = AudioInterruptionRecoveryCoordinator()
         let gate = RecoveryGate()

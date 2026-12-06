@@ -18,6 +18,10 @@ extension AudioRecorderViewModel {
 		guard isCurrentAudioRecovery(request) else {
 			return .cancelled
 		}
+		// Every interruption that begins from here on bumps this epoch. The
+		// recovery fence alone cannot see one that both began and ended during
+		// an await below: `.ended` clears `isInInterruption` again.
+		let interruptionEpoch = recorderStartupInterruptionEpoch
 
 		recoveryCoordinator.updatePhase(.startingContinuation, for: request.id)
 		let nextSegmentIndex = currentSegmentIndex + 1
@@ -41,7 +45,7 @@ extension AudioRecorderViewModel {
 			// interruption can arrive during the wait above, and marking the
 			// continuation started would clear that interruption's state while
 			// the higher-priority session still owns the microphone.
-			guard isCurrentAudioRecovery(request) else {
+			guard continuationStillOwnsRecovery(request, sinceInterruptionEpoch: interruptionEpoch) else {
 				stopAndReleaseRecoveryRecorder(continuationRecorder, at: newSegmentURL)
 				return .cancelled
 			}
@@ -60,6 +64,16 @@ extension AudioRecorderViewModel {
 			// activating the mixable session; its foreground handler saw no live
 			// recorder then, so this is the only place left to restore exclusivity.
 			await restoreExclusiveRecordingSessionIfForegrounded()
+			// An interruption during that category change stopped this segment.
+			// If it already ended, its recovery request is waiting in the
+			// coordinator, which runs it only after `.cancelled`; `.recovered`
+			// would discard it and leave the recording interrupted for good.
+			guard continuationStillOwnsRecovery(request, sinceInterruptionEpoch: interruptionEpoch) else {
+				AppLog.shared.audioSession(
+					"Recovery \(request.id.uuidString) superseded by an interruption while restoring the exclusive session"
+				)
+				return .cancelled
+			}
 			return .recovered
 		} catch is CancellationError {
 			stopAndReleaseRecoveryRecorder(continuationRecorder, at: newSegmentURL)
@@ -72,6 +86,21 @@ extension AudioRecorderViewModel {
 				notify: true
 			)
 		}
+	}
+
+	/// Whether a continuation may still report its result as its own.
+	///
+	/// The recovery fence plus the interruption epoch captured before the
+	/// continuation's first await. An interruption that began and ended during
+	/// that await passes the fence, because `.ended` clears `isInInterruption`,
+	/// but it moves the epoch.
+	@MainActor
+	func continuationStillOwnsRecovery(
+		_ request: AudioRecoveryRequest,
+		sinceInterruptionEpoch interruptionEpoch: UInt64
+	) -> Bool {
+		isCurrentAudioRecovery(request)
+			&& recorderStartupInterruptionEpoch == interruptionEpoch
 	}
 
 	/// Put a recording that recovery resumed in the background back on the
