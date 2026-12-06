@@ -30,7 +30,7 @@ builds also land on the right section.
 | --- | --- |
 | `/bisonnotes-ai-v3-0/` | Page with the 3.0 guide |
 | `/bisonnotes-ai-v2-5/` | Page with the 2.5 guide |
-| `/bisonnotes-ai/` | **302** redirect to the current App Store version's page (`/bisonnotes-ai-v2-5/` until 3.0 ships) |
+| `/bisonnotes-ai/` | **302** redirect to the current App Store version's page (`/bisonnotes-ai-v3-0/` since 3.0 shipped) |
 | `/bisonnotes-ai-v2-4/`, `/bisonnotes-ai-v2-3/`, `/bisonnotes-ai-v2-2/` | **302** redirect to `/bisonnotes-ai/` |
 
 The redirects live in the Redirection plugin's **Redirections** group. Set
