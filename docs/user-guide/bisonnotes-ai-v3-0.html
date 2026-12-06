@@ -29,6 +29,7 @@
     <li><a href="#bn-recording">Recording Features</a>
       <ul>
         <li><a href="#bn-mac">Native Mac App</a></li>
+        <li><a href="#bn-ipad-duo">iPad and iPhone Duo</a></li>
         <li><a href="#bn-pause">Pause &amp; Resume</a></li>
         <li><a href="#bn-action-btn">Action Button</a></li>
         <li><a href="#bn-import-link">Import From Link</a></li>
@@ -71,6 +72,11 @@
     <li><strong>Transcript Cleanup is now a beta feature.</strong> If you already used it, it stays on. Summaries now use whichever version of a transcript you saved, Original or Cleaned, and cleanup pauses in the background and picks up where it left off. See <a href="#bn-cleanup">Transcript Cleanup</a>.</li>
     <li><strong>Trim Recording.</strong> Keep just the part of a recording you want, saved as a new recording. See <a href="#bn-trim">Trimming a Recording</a>.</li>
     <li><strong>Nemotron 3 speaker labels (experimental).</strong> A new on-device speaker-label method from NVIDIA for groups of up to 8 speakers.</li>
+    <li><strong>Built for iPad and iPhone Duo.</strong> Summaries, transcripts and the player open beside your list. Controls stay clear of the fold, and the app keeps your place when you open or close iPhone Duo. See <a href="#bn-ipad-duo">iPad and iPhone Duo</a>.</li>
+    <li><strong>Tap to play from a transcript line.</strong> Tapping a line plays from that point, even when nothing is playing yet. Where there is room beside the player, the transcript follows along. See <a href="#bn-playback">Audio Playback</a>.</li>
+    <li><strong>Recording keeps going after a call.</strong> If you decline or miss a call, or it goes to voicemail, a recording running in the background resumes on its own.</li>
+    <li><strong>Lighter iCloud sync.</strong> Audio already on your device is no longer downloaded again, and unchanged items are no longer rewritten on every sync.</li>
+    <li><strong>Location in exports is your choice.</strong> PDF and RTF exports offer a version with and without location, and say which place would be included. See <a href="#bn-privacy">Privacy &amp; Security</a>.</li>
     <li><strong>More reliable processing.</strong> A finished summary or transcript is never redone or billed twice because of a problem after it was saved, and recordings recover more cleanly after interruptions.</li>
   </ul>
 </div>
@@ -164,10 +170,11 @@
 <details>
   <summary>iCloud Sync Setup</summary>
   <div class="dd">
-    <div class="bn-info"><strong>When does this appear?</strong> After generating your first successful summary.</div>
+    <p>iCloud sync is off until you turn it on in <strong>Settings &rarr; iCloud Sync</strong>.</p>
     <ul>
-      <li><strong>"Enable iCloud Sync"</strong> — Eligible recordings, transcripts, summaries, and selected settings sync across your devices through your private iCloud account. BisonNotes shows a HIPAA notice before enabling this.</li>
-      <li><strong>"Keep Local Only"</strong> — Content stays on this device only. Better for privacy-sensitive content. Can be changed later.</li>
+      <li><strong>Enable iCloud Sync</strong> — Eligible recordings, transcripts, summaries, and selected settings sync across your devices through your private iCloud account. BisonNotes shows a HIPAA notice before enabling this.</li>
+      <li><strong>What syncs</strong> — <em>Include audio files in backup</em> and <em>Include app settings</em> choose whether audio and settings go along. API keys stay in the Keychain and are never included.</li>
+      <li><strong>Already using iCloud on another device?</strong> On a new install, BisonNotes offers to download the summaries it finds in your iCloud.</li>
       <li><strong>Per-recording exclusions</strong> — Use <em>Keep on This Device</em> from a recording row or audio player to keep that recording, transcript, and summary out of BisonNotes iCloud sync and backup.</li>
     </ul>
   </div>
@@ -176,12 +183,16 @@
 <details>
   <summary>Managing &amp; Deleting Recordings</summary>
   <div class="dd">
-    <p>Long press on any recording, or tap and use the "..." menu. Storage options:</p>
+    <p>Tap the trash button on a recording. If it has a summary, choose what to keep:</p>
     <ul>
-      <li><strong>Archive to iCloud Drive</strong> — Copies audio to iCloud Drive, keeps transcript/summary and a saved restore location, and can optionally remove only the local audio file.</li>
-      <li><strong>Audio File Only</strong> — Keeps transcript/summary, removes audio. Good for saving storage.</li>
-      <li><strong>Everything</strong> — Removes audio, transcript, and summary. Cannot be undone.</li>
-      <li><strong>Summary Only</strong> — Keeps audio and transcript. Useful for regenerating with a different engine.</li>
+      <li><strong>Preserve Summary</strong> — Deletes the recording but keeps its summary, which you can still open later.</li>
+      <li><strong>Delete Everything</strong> — Deletes the recording, transcript, summary, and any notes or attached files. Cannot be undone.</li>
+    </ul>
+    <p>Other options:</p>
+    <ul>
+      <li><strong>Remove only a summary or transcript</strong> — Open it and choose Delete Summary or Delete Transcript. The recording stays, so you can generate a new one, for example with a different engine.</li>
+      <li><strong>Free up space but keep everything</strong> — Use <strong>Archive</strong> or <strong>Archive by Date</strong> from the Recordings menu to move audio to iCloud Drive. Transcripts and summaries stay in the app. See <a href="#bn-archive">Archive Audio to iCloud Drive</a>.</li>
+      <li><strong>Export audio</strong> — Choose <strong>Export</strong> from the Recordings menu, select recordings, and save their audio files where you like.</li>
     </ul>
     <div class="bn-info"><strong>Archive note:</strong> Audio archive targets are currently limited to iCloud Drive. Other Files providers such as Dropbox, Google Drive, and Proton Drive are not used for new archives until restore and cleanup behavior is reliable.</div>
     <div class="bn-warn"><strong>Important:</strong> Deletion is permanent. Make sure you have backups if needed.</div>
@@ -214,12 +225,22 @@
   <li><strong>Archive and export</strong> &mdash; Security-scoped archive locations survive relaunch, and native Mac RTF/PDF export and AppKit sharing are available.</li>
 </ul>
 
+<h3 id="bn-ipad-duo">iPad and iPhone Duo</h3>
+<p>On iPad and on iPhone Duo's inner display, BisonNotes uses the extra width:</p>
+<ul>
+  <li><strong>Beside the list</strong> &mdash; Summaries, transcripts and the audio player open next to the list instead of covering it. The open item's row is outlined so you can see which one you are looking at.</li>
+  <li><strong>Unsaved edits are kept</strong> &mdash; Picking another row while a transcript has unsaved changes asks first instead of discarding them.</li>
+  <li><strong>Open and close iPhone Duo freely</strong> &mdash; The section you were in, the item you had open and any sheet stay put when you fold or unfold.</li>
+  <li><strong>Clear of the fold</strong> &mdash; Record puts its controls and actions on either side of the fold, and in the laptop pose Record and Setup sit top and bottom. Toolbar actions move into iPhone Duo&rsquo;s side strip.</li>
+</ul>
+
 <h3 id="bn-pause">Pause &amp; Resume Recording</h3>
 <p>Pause and resume the current recording without stopping the file:</p>
 <ul>
   <li>Tap the <strong>Pause</strong> button while recording. The timer freezes; audio capture stops; the file stays open.</li>
   <li>Tap <strong>Resume</strong> to keep adding to the same audio file from where you left off.</li>
   <li>Works on iPhone, iPad, Apple Watch mute/resume, and Mac. On Mac the underlying pipeline uses <code>AVAudioEngine</code> for a clean pause boundary.</li>
+  <li><strong>Phone calls</strong> &mdash; If a call interrupts a recording that is running in the background and you decline it, miss it, or it goes to voicemail, the recording resumes on its own.</li>
 </ul>
 
 <h3 id="bn-action-btn">iPhone Action Button Integration</h3>
@@ -273,7 +294,7 @@
 <div class="bn-warn"><strong>YouTube note:</strong> YouTube audio/video is not downloaded directly. BisonNotes tries to import public captions as a transcript. If YouTube blocks the caption request, BisonNotes shows directions, an Open YouTube Video button, and a pasted-transcript box so you can copy the transcript from YouTube and import it for summary generation.</div>
 <div class="bn-info"><strong>Security:</strong> Public HTTP links are blocked. Use HTTPS, localhost, or private-network addresses.</div>
 
-<h3>Archive Audio to iCloud Drive</h3>
+<h3 id="bn-archive">Archive Audio to iCloud Drive</h3>
 <ol class="bn-sl">
   <li>Select one or more recordings, or choose the archive option for recordings older than a selected age.</li>
   <li>Choose an iCloud Drive location when the document picker opens.</li>
@@ -307,7 +328,7 @@
   <summary>How to Combine Recordings</summary>
   <div class="dd">
     <ol class="bn-sl">
-      <li><strong>Select recordings</strong> — Go to Recordings tab &rarr; tap "Select" &rarr; check two recordings.</li>
+      <li><strong>Select recordings</strong> — On the Recordings tab, open the Recordings menu (&hellip;), choose Combine, and check two recordings.</li>
       <li><strong>Tap "Combine"</strong> — A "Combine" button appears when two are selected.</li>
       <li><strong>Choose order</strong> — The app recommends chronological order. Tap the "First" card to swap if needed.</li>
       <li><strong>Review &amp; confirm</strong> — Check combined duration preview, tap "Combine Recordings".</li>
@@ -354,7 +375,7 @@
 
     <h4>Requirements</h4>
     <ul>
-      <li><strong>Transcription:</strong> iOS 18.5+ or native macOS 15+, with a Parakeet model download. No additional Local Speaker Labels RAM/device guarantee is published without measured evidence.</li>
+      <li><strong>Transcription:</strong> iOS 18.5+ or native macOS 15+, with a Parakeet model download.</li>
       <li><strong>AI Summary (MLX Swift):</strong> 4GB+ RAM. Uses Ternary Bonsai models scaled to your device.</li>
       <li><strong>Storage:</strong> MLX models are about 470 MB to 2.3 GB on iPhone and iPad. Native macOS also offers an optional 27B model of about 8.5 GB. Parakeet transcription downloads separately.</li>
     </ul>
@@ -411,7 +432,7 @@
     <ul>
       <li><strong>LiteLLM</strong> — Base URL: your server (e.g., <code>http://localhost:4000/v1</code>)</li>
       <li><strong>llama.cpp</strong> — Base URL: <code>http://localhost:8080</code>. API key: "no-key" or empty.</li>
-      <li><strong>Groq</strong> — Base URL: <code>https://api.groq.com/v1</code>. API key from <a href="https://console.groq.com" target="_blank" rel="noopener">console.groq.com</a></li>
+      <li><strong>Groq</strong> — Base URL: <code>https://api.groq.com/openai/v1</code>. API key from <a href="https://console.groq.com" target="_blank" rel="noopener">console.groq.com</a></li>
       <li><strong>Nebius</strong> — Your Nebius endpoint URL</li>
       <li><strong>Custom</strong> — Any compatible chat-completion endpoint</li>
     </ul>
@@ -425,7 +446,7 @@
     </ol>
     <div class="bn-info"><strong>Self-hosted server over HTTP:</strong> A private IP address (e.g., <code>http://192.168.1.50:4000/v1</code>) works as is. Any other HTTP address &mdash; a hostname, a public IP, or a Tailscale <code>100.x</code> address &mdash; needs Development Mode: Allow Public HTTP, which appears under the Base URL. See <a href="#bn-privacy">Endpoint safety</a>.</div>
 
-    <div class="bn-info"><strong>llama.cpp setup:</strong> Clone from <a href="https://github.com/ggerganov/llama.cpp" target="_blank" rel="noopener">github.com/ggerganov/llama.cpp</a>, build, run <code>./server --model &lt;model.gguf&gt;</code>. Or use Python: <code>pip install 'llama-cpp-python[server]'</code></div>
+    <div class="bn-info"><strong>llama.cpp setup:</strong> Install from <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener">github.com/ggml-org/llama.cpp</a>, then run <code>llama-server -m &lt;model.gguf&gt;</code>. Or use Python: <code>pip install 'llama-cpp-python[server]'</code></div>
 
     <p><strong>Best for:</strong> Using LiteLLM, llama.cpp, Nebius, Groq, or other compatible services</p>
   </div>
@@ -613,7 +634,6 @@
       <li><strong>Rename speakers:</strong> Open the completed transcript, use its existing speaker controls to rename a speaker, and save. The saved mapping is used by speaker-aware transcript and summary views.</li>
     </ol>
     <div class="bn-warn"><strong>Fallback:</strong> If the selected model is missing, LS-EEND exceeds one hour, or timing/alignment/diarization fails, BisonNotes keeps the complete unlabeled Parakeet transcript and shows a visible warning. It does not silently switch methods or upload audio.</div>
-    <div class="bn-info"><strong>Measured limits:</strong> This guide does not publish model sizes, RAM/device guarantees, performance, or accuracy. Those claims require the opt-in model/accuracy gate in the regression regimen.</div>
   </div>
 </details>
 
@@ -623,7 +643,7 @@
   <div class="dd">
     <ol class="bn-sl">
       <li><strong>Install a Whisper-compatible server:</strong> Run your preferred local server on port 9000, then configure its REST API or Wyoming endpoint below.</li>
-      <li><strong>Configure:</strong> Setup &rarr; Transcription Settings &rarr; Whisper (Local Server). Set server URL and port (default: 9000). Choose protocol (REST API or Wyoming) and model size.</li>
+      <li><strong>Configure:</strong> Setup &rarr; Transcription Settings &rarr; Whisper (Local Server). Set server URL and port (default: 9000 for REST, 10300 for Wyoming). Choose protocol (REST API or Wyoming) and model size.</li>
     </ol>
     <div class="bn-info"><strong>Protocols:</strong> REST API = traditional HTTP file uploads. Wyoming = modern WebSocket streaming.</div>
   </div>
@@ -778,6 +798,8 @@
   <li><strong>Seek Control</strong> — Drag scrubber for precise positioning</li>
   <li><strong>Background Playback</strong> — Audio continues when app is minimized</li>
   <li><strong>Audio Session Management</strong> — Handles interruptions gracefully</li>
+  <li><strong>Play from a transcript line</strong> &mdash; Tap any line of a transcript to play from that point, whether or not audio is already playing.</li>
+  <li><strong>Read along</strong> &mdash; On iOS and iPadOS 27.1 or later, when there is room beside the player (iPad, or iPhone Duo&rsquo;s inner display), the transcript appears next to it, highlights the current passage and keeps it in view. Speaker names and your chosen transcript version are shown.</li>
 </ul>
 
 <!-- ============================================================ -->
@@ -920,6 +942,12 @@
 </ul>
 <div class="bn-warn"><strong>Development Mode:</strong> Enable it only on networks you control. It exists so you can connect to a self-hosted server that is not on a private IP address, such as one reached over Tailscale. It is one setting shared by all of these services, so turning it on in any of their settings allows public HTTP for all of them.</div>
 
+<h3>Location in exports</h3>
+<p>When a recording has a location, summary exports offer it as a choice: <strong>PDF &ndash; Full summary with location and map</strong> or <strong>PDF &ndash; Without location</strong>, and the same pair for RTF. The dialog names the place a with-location export would include, since a recording&rsquo;s location is often home.</p>
+
+<h3>Diagnostic logs</h3>
+<p>Exported diagnostic logs leave out recording names, titles, transcript text and coordinates, so you can email them for support without sharing what you recorded.</p>
+
 <h3>Share Extension hardening</h3>
 <p>Imports from the Share Extension are now authorized with one-time tokens before the main app scans the shared container, and the imported files themselves are file-protected. Full file paths are no longer written to logs.</p>
 
@@ -934,7 +962,7 @@
     <ul>
       <li><strong>No Audio:</strong> Check microphone permissions in Settings &rarr; Privacy</li>
       <li><strong>Poor Quality:</strong> Adjust audio quality settings, ensure proper mic distance</li>
-      <li><strong>Background Recording:</strong> Enable in app settings</li>
+      <li><strong>Recording stopped in the background:</strong> Background recording needs no setting. Check microphone permission, and open the app after an interruption so it can finish recovering.</li>
       <li><strong>Mac meeting audio missing:</strong> Enable Record Meeting Audio in BisonNotes Settings &rarr; Recording, grant BisonNotes access in macOS System Settings &rarr; Privacy &amp; Security &rarr; Screen &amp; System Audio Recording, then quit and reopen BisonNotes. If permission or mixing fails, the app still saves microphone audio.</li>
       <li><strong>A call interrupted a recording:</strong> The completed portion is preserved and appears in Recordings. If iOS would not return the microphone while BisonNotes was in the background, recovery is deferred &mdash; open the app to let it finish, then start a new recording if you still need one.</li>
       <li><strong>Mac meeting recording has system audio but no microphone:</strong> The microphone could not start or was lost during capture, and BisonNotes deliberately saved the usable track. Check macOS microphone permission and the selected input, reconnect the device, and make a short test recording.</li>
@@ -948,7 +976,7 @@
   <div class="dd">
     <ul>
       <li><strong>Connection Failed:</strong> Check internet and API keys</li>
-      <li><strong>Timeout Errors:</strong> Increase timeout settings</li>
+      <li><strong>Timeout Errors:</strong> Raise Request Timeout in AI Settings, or use a smaller model</li>
       <li><strong>Authentication Errors:</strong> Verify API credentials</li>
       <li><strong>&ldquo;Public HTTP endpoints are blocked&rdquo;:</strong> The endpoint uses plain <code>http://</code> to an address that isn't <code>localhost</code> or a private IP. Turn on Development Mode: Allow Public HTTP under the Base URL, or serve the endpoint over HTTPS.</li>
     </ul>
@@ -961,7 +989,7 @@
     <ul>
       <li><strong>No Transcription:</strong> Check engine configuration</li>
       <li><strong>Poor Quality:</strong> Try a different engine or model</li>
-      <li><strong>Large File Issues:</strong> Enable chunking for files over 5 minutes</li>
+      <li><strong>Large files:</strong> Long recordings are split into chunks automatically. If one fails, try again on Wi-Fi with the app open</li>
       <li><strong>A model stays "not ready" after an interrupted download:</strong> A multi-part model interrupted mid-copy is now correctly reported as incomplete. Start the model setup again; the retained download cache lets it resume rather than start over.</li>
       <li><strong>Parakeet says a model is missing:</strong> Open Transcription Settings and re-download the selected Parakeet model. BisonNotes will reuse valid cached files when they exist, but clears stale settings if the files were removed.</li>
     </ul>
@@ -985,8 +1013,7 @@
   <summary>Data Issues</summary>
   <div class="dd">
     <ul>
-      <li><strong>Missing Recordings:</strong> Use Data Migration tools</li>
-      <li><strong>Corrupted Data:</strong> Clear and re-import data</li>
+      <li><strong>Missing or mismatched recordings:</strong> Open Settings &rarr; Advanced Troubleshooting and run the Local Data Report. It finds problems without deleting anything. Review Unreferenced Audio lists audio files that no recording points to.</li>
       <li><strong>Sync Problems:</strong> Check iCloud settings</li>
       <li><strong>A backup says it is waiting:</strong> An automatic sync was already running. Your request starts as soon as that run finishes; leave the app open.</li>
       <li><strong>Sync reported as deferred:</strong> iCloud asked BisonNotes to wait before sending more requests. The work is kept and retried &mdash; most common right after a large first sync.</li>
@@ -1019,7 +1046,7 @@
       <li><strong>Stale Job Detection</strong> (v1.7) &mdash; Intelligent detection and recovery of stuck jobs, with timeouts based on actual processing start time</li>
       <li><strong>Job Cancellation</strong> (v1.7) &mdash; Properly cancel and interrupt running jobs when the app is backgrounded or closed</li>
       <li><strong>On Device AI Handling</strong> &mdash; Local AI jobs are gracefully interrupted when the app is backgrounded, since GPU processing requires the app to stay open</li>
-      <li><strong>Live Transcription</strong> (v1.8) &mdash; On-device speech-to-text streamed in real time during recording via SFSpeechRecognizer; transcript auto-saved when recording stops</li>
+      <li><strong>Live Transcription</strong> (v1.8) &mdash; On-device speech-to-text streamed in real time during recording using Apple&rsquo;s speech recognition; transcript auto-saved when recording stops</li>
       <li><strong>Duplicate Summary Cleanup</strong> (v1.8) &mdash; Automatically reconciles superseded summaries during iCloud sync; local troubleshooting reports identify relationship issues without deleting content</li>
       <li><strong>Temporary audio cleanup</strong> (v2.1) &mdash; Conservative startup cleanup removes stale scratch, merge, and chunk files left by failed or interrupted audio workflows without touching active recordings.</li>
     </ul>
@@ -1067,8 +1094,6 @@
     <ul>
       <li><strong>GPS Integration</strong> — Automatic capture</li>
       <li><strong>Reverse Geocoding</strong> — Coordinates to addresses</li>
-      <li><strong>Smart Search</strong> — 3-tier fallback system</li>
-      <li><strong>University Database</strong> — Built-in campus mapping</li>
       <li><strong>Interactive Maps</strong> — View recording locations</li>
       <li><strong>Manual Location</strong> — Add locations after recording</li>
     </ul>
@@ -1082,23 +1107,19 @@
       <strong>iCloud Sync Notice:</strong> BisonNotes AI and uploads to iCloud are not HIPAA-compliant. When iCloud Sync is enabled, eligible recordings, transcripts, summaries, and selected settings may be uploaded to your private iCloud account.
     </div>
     <ul>
-      <li><strong>iCloud Backup</strong> &mdash; Full backup of all data to iCloud Drive</li>
       <li><strong>Audio Archive to iCloud Drive</strong> &mdash; Space-saving audio offload with tracked restore locations. Third-party Files providers are paused for archive targets for now.</li>
-      <li><strong>Auto-Backup</strong> (v1.7) &mdash; Automatically backs up when new recordings are created</li>
       <li><strong>Automatic cross-device sync</strong> &mdash; When iCloud Sync is enabled, BisonNotes reconciles eligible recordings, transcripts, and summaries when the app launches or becomes active. The Include audio files checkbox controls whether audio files are uploaded and restored.</li>
-      <li><strong>CloudKit Sync</strong> &mdash; Optional summary synchronization across devices with paginated queries and schema-safe fallback for reliability</li>
       <li><strong>Batched sync</strong> (v2.4) &mdash; A routine pass reads the dataset in a small number of batched requests and issues one batched save and one batched delete, instead of a request per record. Deletion markers from other devices are worked out together and applied once.</li>
       <li><strong>Throttle-aware retries</strong> (v2.4) &mdash; BisonNotes honors the wait iCloud asks for. A long wait becomes a deferred run that is retried later; queued work is never dropped.</li>
       <li><strong>One operation at a time</strong> (v2.4) &mdash; Sync requests that arrive during a run join it or collapse into a single follow-up, and a backup or restore you start yourself reports that it is waiting rather than returning zeroed counts.</li>
       <li><strong>Metadata before audio</strong> (v2.4) &mdash; Recording details sync without waiting on audio uploads, and audio transfer is measured separately.</li>
       <li><strong>Mac, iPhone, and iPad sync</strong> &mdash; iOS, iPadOS, and native macOS use the shared iCloud container <code>iCloud.Bison-Networking.BisonNotes-AI</code>. Devices must use the same Apple ID and CloudKit environment. Local Debug builds use the CloudKit development environment, while TestFlight and App Store builds use production, so a Debug Mac build will not see production iPhone or iPad records until the build channel/environment matches.</li>
-      <li><strong>Production schema required</strong> &mdash; TestFlight and App Store builds require the CloudKit production schema to include the app-managed backup record types before sync can save new backup records. Production clients cannot create new CloudKit record types at runtime.</li>
       <li><strong>Review iCloud Items</strong> &mdash; Current app versions mark synced content as active before it is automatically restored on other devices. Older cloud-only items that are not marked active are held in Settings, where they can be restored or deleted from BisonNotes iCloud sync records.</li>
       <li><strong>Keep on This Device</strong> &mdash; Mark an individual recording from its recording row or audio player to exclude that recording, transcript, and summary from BisonNotes iCloud sync and backup. When enabled, BisonNotes skips future app-managed iCloud sync/backup for that item and removes known app-created iCloud records when iCloud is available.</li>
       <li><strong>Deleted item cleanup</strong> &mdash; Deleting a recording writes an iCloud deletion marker and removes known app-created iCloud records. Other devices apply that marker before uploading so deleted items are not silently re-created. Active cloud-only records without a deletion marker are restored, while older untrusted cloud-only records are held for review.</li>
       <li><strong>Summary-only cleanup</strong> &mdash; Deleting a summary while keeping its recording/transcript queues removal of the summary&rsquo;s live record, backup record, and content-index reference. If iCloud is unavailable, BisonNotes retries the queued removal later.</li>
       <li><strong>Sensitive data excluded</strong> (v1.11) &mdash; API keys are never written into iCloud settings backups; if a previous backup contained them, they are restored into the Keychain instead.</li>
-      <li>Prompted after generating your first summary</li>
+      <li><strong>Lighter syncing</strong> (v3.0) &mdash; Audio already on a device is not downloaded again, and unchanged items are not rewritten on every sync.</li>
     </ul>
   </div>
 </details>
@@ -1143,7 +1164,7 @@
     <h4>Data Management</h4>
     <ul>
       <li>Export important recordings as PDF</li>
-      <li>Use iCloud Backup for eligible items; use Keep on This Device for items you want excluded from BisonNotes iCloud sync and backup</li>
+      <li>Turn on iCloud Sync for eligible items; use Keep on This Device for items you want excluded from BisonNotes iCloud sync and backup</li>
       <li>Archive older audio to iCloud Drive before deleting local copies</li>
       <li>Clean up old recordings</li>
       <li>Use descriptive titles</li>
@@ -1177,7 +1198,7 @@
     <h4>Local / Self-Hosted</h4>
     <ul>
       <li><a href="https://ollama.com" target="_blank" rel="noopener">Ollama</a></li>
-      <li><a href="https://github.com/ggerganov/llama.cpp" target="_blank" rel="noopener">External llama.cpp-compatible server</a></li>
+      <li><a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener">External llama.cpp-compatible server</a></li>
       <li><a href="https://llama-cpp-python.readthedocs.io/en/latest/server/" target="_blank" rel="noopener">llama-cpp-python</a></li>
       <li><a href="https://github.com/BerriAI/litellm" target="_blank" rel="noopener">LiteLLM</a></li>
       <li><a href="https://groq.com" target="_blank" rel="noopener">Groq</a></li>

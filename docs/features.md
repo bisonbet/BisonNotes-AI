@@ -10,6 +10,7 @@ This page covers how to use BisonNotes AI 3.0. For the illustrated guide, see th
 - [Beta features](#beta-features)
 - [Importing](#importing)
 - [Working with recordings](#working-with-recordings)
+- [iPad and iPhone Duo](#ipad-and-iphone-duo)
 - [iCloud sync](#icloud-sync)
 - [Audio archive](#audio-archive)
 - [Privacy and security](#privacy-and-security)
@@ -32,6 +33,8 @@ This page covers how to use BisonNotes AI 3.0. For the illustrated guide, see th
   (iOS 18+). Mac desktop widgets open the app and start a new recording.
 - **Live Transcription**: optional on-device speech-to-text while you record. The
   transcript is saved when you stop.
+- **Phone calls**: if a call interrupts a recording running in the background and
+  you decline it, miss it, or it goes to voicemail, recording resumes on its own.
 
 ### iPhone Action Button
 
@@ -224,12 +227,20 @@ tap its **X** to clear it. Filters and search can be combined.
 
 ### Trim Recording
 
-Choose a start and end point and save the clip as a new recording. The original
-is left unchanged.
+Open **Trim** from the audio player, or touch and hold a recording and choose
+**Trim Recording…**. Choose a start and end point (or tap **Find Trailing
+Silence**) and tap **Save as New Recording**. The original is left unchanged.
+
+### Playback
+
+Tap any line of a transcript to play from that point. On iOS and iPadOS 27.1 or
+later, when there is room beside the player, the transcript follows playback and
+highlights the current passage.
 
 ### Combine Recordings
 
-1. On the Recordings tab, enter selection mode and select two recordings.
+1. On the Recordings tab, open the Recordings menu, choose **Combine**, and
+   select two recordings.
 2. Tap **Combine**, choose which recording goes first, and check the combined
    length.
 3. Tap **Combine Recordings**. You can delete the originals afterwards.
@@ -241,7 +252,25 @@ generate new ones for the combined file.
 
 - Edit a recording's title from the audio player or transcript editor. The
   summary also offers AI-suggested titles.
-- Share any recording as an audio file from the share sheet.
+- Share any recording as an audio file from the share sheet, or choose
+  **Export** from the Recordings menu to save several at once.
+- Summary PDF and RTF exports offer a version with and without the recording's
+  location; the dialog names the place a with-location export would include.
+
+### Deleting
+
+Tap the trash button on a recording. If it has a summary, choose **Preserve
+Summary** to keep the summary, or **Delete Everything** to remove the recording,
+transcript, summary, and attachments. To remove only a summary or transcript,
+open it and delete it there.
+
+## iPad and iPhone Duo
+
+On iPad and iPhone Duo's inner display, summaries, transcripts, and the audio
+player open beside the list, and the open item's row is outlined. Picking
+another row while a transcript has unsaved edits asks first. Opening or closing
+iPhone Duo keeps your section, the open item, and any sheet in place, and
+controls stay clear of the fold.
 
 ## iCloud sync
 
@@ -259,6 +288,7 @@ notice that BisonNotes AI and its iCloud uploads are **not HIPAA-compliant**.
   delete it too instead of uploading it again. Deletions made offline are sent
   when iCloud becomes available.
 - When two devices edit the same item, the newest edit wins.
+- Audio already on a device isn't downloaded again.
 - Older cloud-only items that can't be confirmed as active wait in **Settings ›
   iCloud Sync › Review iCloud Items**, where you can restore or delete them.
 - API keys are never included in iCloud settings backups.
@@ -298,6 +328,8 @@ restore.
   **Development Mode: Allow Public HTTP** (one shared setting)
   unblocks any other HTTP address, including hostnames and Tailscale
   `100.x` addresses.
+- Exported diagnostic logs leave out recording names, titles, transcript text,
+  and coordinates.
 
 > **Not HIPAA compliant.** BisonNotes AI is a personal productivity app and does
 > not provide Business Associate Agreements. Don't use it to record or process

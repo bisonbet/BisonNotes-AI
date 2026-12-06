@@ -16,6 +16,18 @@ release's complete user guide is in [user-guide](user-guide/README.md).
   model on the Neural Engine, for up to 8 speakers. FluidAudio is updated to
   0.17.
 - **Trim Recording**: save a start and end clip as a new recording.
+- **iPad and iPhone Duo**: summaries, transcripts, and the player open beside the
+  list; navigation survives opening and closing iPhone Duo, and controls stay
+  clear of the fold.
+- **Read along**: tap a transcript line to play from it; beside the player the
+  transcript follows playback (iOS and iPadOS 27.1).
+- **Call recovery**: a background recording resumes after a declined or missed
+  call, or one that goes to voicemail.
+- **Lighter iCloud sync**: audio already on a device isn't downloaded again, and
+  unchanged rows aren't rewritten on every sync.
+- **Privacy**: location in summary exports is opt-in, diagnostic logs leave out
+  recording content, and redirects from Google's API are checked by the
+  endpoint policy.
 - **Reliability hardening**: work that runs after a save can no longer make the
   app treat a saved result as failed. Before this, that could bill an AI
   provider twice for one summary or rerun a finished transcription. Also

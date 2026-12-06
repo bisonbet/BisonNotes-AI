@@ -25,7 +25,11 @@ choose them.
 ## Features
 
 - 🎙️ **Record anywhere**: iPhone, iPad, Apple Watch, and Mac, with pause and
-  resume, a Control Center widget, and Action Button support.
+  resume, a Control Center widget, and Action Button support. Recording picks
+  up again after a declined or missed call.
+- ✂️ **Trim recordings**: keep just the part you want as a new recording.
+- 📱 **Built for iPad and iPhone Duo**: summaries, transcripts, and the player
+  open beside your list, and the transcript follows along as you listen.
 - ⌚️ **Independent Watch recorder**: records on its own and sends complete files
   to the phone, even after going offline.
 - 🖥️ **Mac meeting capture**: mix system audio with your microphone, with
