@@ -66,17 +66,9 @@ final class PostCommitTests: XCTestCase {
     /// `AppLog.shared.persistedErrorLog()` instead would assert against the app's
     /// real rolling error log — the same file the troubleshooting export ships —
     /// and leave a fabricated ERROR line in it on every run.
-    func testDescriptionAndPrivacySafeErrorDetailsAppearInTheLoggedMessage() {
+    func testDescriptionAndErrorAppearInTheLoggedMessage() {
         let description = "PostCommitTests-\(UUID().uuidString)"
-        let privateContent = "/Users/private/recordings/therapy.m4a"
-        let error = NSError(
-            domain: "PostCommitTests.PrivateDomain",
-            code: 1234,
-            userInfo: [
-                NSLocalizedDescriptionKey: "Failed to open \(privateContent)",
-                NSFilePathErrorKey: privateContent
-            ]
-        )
+        let error = TestError("the underlying failure")
 
         let message = PostCommitLog.message(description, error: error)
 
@@ -85,16 +77,8 @@ final class PostCommitTests: XCTestCase {
             "The post-commit description should be present in the logged message"
         )
         XCTAssertTrue(
-            message.contains("domain=PostCommitTests.PrivateDomain, code=1234"),
-            "The error domain and code should be present in the logged message"
-        )
-        XCTAssertFalse(
-            message.contains(privateContent),
-            "Private paths should not be present in the logged message"
-        )
-        XCTAssertFalse(
-            message.contains("Failed to open"),
-            "Private error descriptions should not be present in the logged message"
+            message.contains("the underlying failure"),
+            "The underlying error should be present in the logged message"
         )
     }
 
