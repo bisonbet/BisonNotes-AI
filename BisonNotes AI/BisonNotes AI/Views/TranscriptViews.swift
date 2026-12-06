@@ -1287,7 +1287,7 @@ struct TranscriptsView: View {
                     .environmentObject(recorderVM)
                     // Fresh editor state for each transcript.
                     .id(recordingId)
-                    .environment(\.embeddedDetailClose, EmbeddedDetailClose { selectedTranscriptRecordingID = nil })
+                    .environment(\.embeddedDetailClose, EmbeddedDetailClose(id: "transcripts") { selectedTranscriptRecordingID = nil })
             } else {
                 ContentUnavailableView(
                     "No Transcript Yet",

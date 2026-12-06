@@ -275,9 +275,26 @@ extension View {
 /// How a detail view is hosted. A detail in a split-view column has no Done
 /// button and must not wrap itself in another `NavigationStack`; closing it
 /// clears the selection instead of dismissing a sheet.
-struct EmbeddedDetailClose {
+///
+/// Equal when it closes the same list's detail. The list builds a fresh
+/// closure on every render; compared as a closure, every list render
+/// re-rendered the whole detail, which fed a render loop through the detail's
+/// focused scene value (see `SummaryExportAction`).
+struct EmbeddedDetailClose: Equatable {
+    /// Names the list whose selection this clears, such as "summaries".
+    let id: String
     let action: () -> Void
+
+    init(id: String, action: @escaping () -> Void) {
+        self.id = id
+        self.action = action
+    }
+
     func callAsFunction() { action() }
+
+    static func == (lhs: EmbeddedDetailClose, rhs: EmbeddedDetailClose) -> Bool {
+        lhs.id == rhs.id
+    }
 }
 
 extension EnvironmentValues {

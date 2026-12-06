@@ -294,7 +294,7 @@ struct SummaryDetailView: View {
         )
         .focusedSceneValue(
             \.summaryExportAction,
-            SummaryExportAction {
+            SummaryExportAction(summaryID: summaryData.id) {
                 showingExportFormatPicker = true
             }
         )

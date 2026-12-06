@@ -7,8 +7,20 @@ import SwiftUI
 
 /// An action supplied by the currently focused summary scene so app-level
 /// commands act on one window instead of broadcasting to every open summary.
-struct SummaryExportAction {
+///
+/// Equal when it targets the same summary. The detail publishes a fresh
+/// closure on every render, and the app's `@FocusedValue` re-renders the whole
+/// scene whenever the value changes. Comparing closures counted every render
+/// as a change, so the scene and the detail re-rendered each other without
+/// end — on iOS 27 that kept replacing an open menu, and the Summary Prompt
+/// picker ignored every tap.
+struct SummaryExportAction: Equatable {
+    let summaryID: UUID
     let perform: () -> Void
+
+    static func == (lhs: SummaryExportAction, rhs: SummaryExportAction) -> Bool {
+        lhs.summaryID == rhs.summaryID
+    }
 }
 
 /// An action supplied by the currently focused transcript editor so the app's

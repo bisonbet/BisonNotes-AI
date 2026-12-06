@@ -263,7 +263,7 @@ struct SummariesView: View {
             // Fresh view state for each summary; the detail keeps its own
             // edits, export and regeneration state.
             .id(recordingId)
-            .environment(\.embeddedDetailClose, EmbeddedDetailClose { selectedSummaryRecordingID = nil })
+            .environment(\.embeddedDetailClose, EmbeddedDetailClose(id: "summaries") { selectedSummaryRecordingID = nil })
         } else if selectedSummaryRecordingID != nil {
             ContentUnavailableView(
                 "Summary Not Available",
