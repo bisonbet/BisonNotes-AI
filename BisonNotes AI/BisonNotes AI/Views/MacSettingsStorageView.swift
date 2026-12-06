@@ -139,9 +139,7 @@ private extension MacStorageSettingsPane {
                 includeAudioFiles: iCloudBackupIncludeAudioFiles,
                 restoreSettings: iCloudBackupIncludeSettings
             )
-            afterCommit("Synchronizing restored recording URLs", category: .coreData) {
-                try appCoordinator.syncRecordingURLs()
-            }
+            try appCoordinator.syncRecordingURLs()
 
             let settingsText: String
             if result.settingsRestored {
