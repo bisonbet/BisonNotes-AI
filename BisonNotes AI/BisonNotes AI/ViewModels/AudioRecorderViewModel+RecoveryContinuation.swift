@@ -123,7 +123,10 @@ extension AudioRecorderViewModel {
 		guard await enhancedAudioSessionManager.restoreExclusiveRecordingAfterBackgroundRecovery() else {
 			return
 		}
-		if !recorder.isRecording {
+		// The user can pause during the category change. A paused recorder also
+		// reports `isRecording == false`, but it is not a failure, and recovery
+		// would start a continuation and resume capture the user asked to stop.
+		if !recorder.isRecording, !isPaused {
 			AppLog.shared.audioSession(
 				"Recorder stopped while restoring the exclusive session; requesting recovery",
 				level: .error

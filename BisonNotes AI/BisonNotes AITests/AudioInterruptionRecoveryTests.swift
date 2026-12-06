@@ -623,6 +623,26 @@ final class AudioInterruptionRecoveryTests: XCTestCase {
         viewModel.stopInterruptionWatchdog()
     }
 
+    /// A user can pause while the exclusive-session category change is in
+    /// flight, and a paused recorder reports `isRecording == false` too. That is
+    /// not an unexpected stop: recovering would start a continuation segment and
+    /// resume capture the user asked to stop.
+    func testUnexpectedStopRecoveryNeverResumesAUserPausedRecording() async {
+        let viewModel = AudioRecorderViewModel(audioSessionManager: EnhancedAudioSessionManager())
+        let sessionID = UUID()
+        viewModel.recordingSessionID = sessionID
+        viewModel.recoveryCoordinator.beginRecordingSession(sessionID)
+        viewModel.recordingIntentActive = true
+        viewModel.isRecording = true
+        viewModel.recordingURL = URL(fileURLWithPath: "/tmp/recording.m4a").standardizedFileURL
+        viewModel.recordingState = .paused
+
+        await viewModel.attemptResumeAfterUnexpectedStop()
+
+        XCTAssertEqual(viewModel.recoveryCoordinator.operationCount, 0, "No recovery starts for a paused recording")
+        XCTAssertTrue(viewModel.isPaused, "The user's pause stands")
+    }
+
     func testUnexpectedBackgroundStopIsNeverRetainedAsAFollowUp() async {
         let coordinator = AudioInterruptionRecoveryCoordinator()
         let gate = RecoveryGate()
