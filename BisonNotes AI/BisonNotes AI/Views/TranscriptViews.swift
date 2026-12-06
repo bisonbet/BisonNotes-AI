@@ -35,16 +35,30 @@ private struct TranscriptDeletionRequest {
 
 /// The persisted parts of an editable transcript that represent unsaved work.
 /// The recording title is intentionally excluded because it has its own
-/// immediate persistence action in the editor.
+/// immediate persistence action in the editor. The selected version is
+/// included: summaries read it, so choosing one is a change to save.
 struct TranscriptEditorSnapshot: Equatable {
     let segmentTexts: [String]
     let segmentCleanups: [TranscriptSegmentCleanup?]
     let speakerMappings: [String: String]
+    let representation: TranscriptRepresentation
 
-    init(segments: [TranscriptSegment], speakerMappings: [String: String]) {
+    init(
+        segments: [TranscriptSegment],
+        speakerMappings: [String: String],
+        representation: TranscriptRepresentation = .original
+    ) {
         self.segmentTexts = segments.map(\.text)
         self.segmentCleanups = segments.map(\.cleanup)
         self.speakerMappings = speakerMappings
+        self.representation = representation
+    }
+
+    /// Same segments and speaker names, whichever version is selected.
+    func hasSameContent(as other: TranscriptEditorSnapshot) -> Bool {
+        segmentTexts == other.segmentTexts
+            && segmentCleanups == other.segmentCleanups
+            && speakerMappings == other.speakerMappings
     }
 }
 
@@ -68,11 +82,27 @@ struct TranscriptsView: View {
     @ObservedObject private var backgroundProcessingManager = BackgroundProcessingManager.shared
     @State private var recordings: [(recording: RecordingEntry, transcript: TranscriptData?)] = []
     @State private var importedTranscripts: [(recording: RecordingEntry, transcript: TranscriptData?)] = []
-    @State private var selectedRecording: RecordingEntry?
-    @State private var showingAudioCleanupPrompt = false
+    /// The recording whose transcript is open, kept per scene so it survives
+    /// opening and closing iPhone Duo and relaunches.
+    @SceneStorage("transcripts.selectedRecordingID") private var selectedTranscriptRecordingID: String?
+    /// The transcript waiting to open while the user decides what to do with
+    /// unsaved edits in the open one.
+    @State private var pendingTranscriptRecordingID: String?
+    /// Bumped on every open so the split view brings the editor forward even
+    /// when the selection did not change.
+    @State private var transcriptRevealToken = 0
+    /// "Show N more" switches the list column to the full list in place rather
+    /// than pushing a page. A page pushed inside the list column sits under the
+    /// detail when a split view is collapsed, so opening a row from it showed
+    /// nothing (iPhone and iPhone Duo).
+    @State private var transcriptFullList: TranscriptListSource?
+    @State private var showingUnsavedEditsPrompt = false
+    /// Reports unsaved edits in the editor in the detail column.
+    @State private var unsavedEditsGuard = UnsavedEditsGuard()
     @State private var recordingPendingTranscription: RecordingEntry?
     @State private var selectedLocationData: LocationData?
     @State private var locationAddresses: [URL: String] = [:]
+    @State private var loadErrorMessage: String?
     @State private var showingTranscriptionCompletionAlert = false
     @State private var completedTranscriptionText = ""
     @State private var isCheckingForCompletions = false
@@ -95,52 +125,38 @@ struct TranscriptsView: View {
     @State private var generatingSummaryRecordingIds: Set<UUID> = []
 
     var body: some View {
-        AdaptiveNavigationWrapper {
-            mainContentView
-        }
-        .sheet(item: $selectedRecording) { recording in
-            if let recordingId = recording.id,
-               let transcript = appCoordinator.getTranscriptData(for: recordingId) {
-                EditableTranscriptView(recording: recording, transcript: transcript, transcriptManager: TranscriptManager.shared)
-                    .environmentObject(appCoordinator)
-                    .environmentObject(recorderVM)
-                    .nativeMacModalSizing(width: 820, height: 720)
-                    .nativeMacPresentationContext(.modalSheet)
-            } else {
-                TranscriptDetailView(recording: recording, transcriptText: "")
-                    .environmentObject(appCoordinator)
-                    .environmentObject(recorderVM)
-                    .nativeMacModalSizing(width: 820, height: 720)
-                    .nativeMacPresentationContext(.modalSheet)
+        navigationRoot
+        #if !os(macOS)
+        .confirmationDialog(
+            "Save Changes to Transcript?",
+            isPresented: $showingUnsavedEditsPrompt,
+            titleVisibility: .visible
+        ) {
+            Button("Save Changes") {
+                if unsavedEditsGuard.save() {
+                    openPendingTranscript()
+                } else {
+                    pendingTranscriptRecordingID = nil
+                }
             }
+            Button("Discard Changes", role: .destructive) {
+                openPendingTranscript()
+            }
+            Button("Cancel", role: .cancel) {
+                pendingTranscriptRecordingID = nil
+            }
+        } message: {
+            Text("Your transcript changes have not been saved.")
         }
+        #endif
         .sheet(item: $selectedLocationData) { locationData in
             LocationDetailView(locationData: locationData)
                 .nativeMacModalSizing(width: 680, height: 620)
                 .nativeMacPresentationContext(.modalSheet)
         }
-        .confirmationDialog(
-            "Clean Audio Before Transcribing?",
-            isPresented: $showingAudioCleanupPrompt,
-            titleVisibility: .visible
-        ) {
-            Button("Clean & Transcribe") {
-                if let recording = recordingPendingTranscription {
-                    recordingPendingTranscription = nil
-                    transcriptionStarter.startTranscription(for: recording, cleanFirst: true, appCoordinator: appCoordinator)
-                }
-            }
-            Button("Transcribe As-Is") {
-                if let recording = recordingPendingTranscription {
-                    recordingPendingTranscription = nil
-                    transcriptionStarter.startTranscription(for: recording, cleanFirst: false, appCoordinator: appCoordinator)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                recordingPendingTranscription = nil
-            }
-        } message: {
-            Text("Cleaning reduces static and normalizes volume, which can improve transcription accuracy. The original audio file is not changed.")
+        .sheet(item: $recordingPendingTranscription) { recording in
+            AudioTranscriptionOptionsSheet(recording: recording)
+                .environmentObject(appCoordinator)
         }
         .confirmationDialog(
             "Delete Transcript?",
@@ -176,6 +192,14 @@ struct TranscriptsView: View {
         } message: {
             Text(completedTranscriptionText.isEmpty ? "A background transcription has completed. The transcript is now available for editing." : completedTranscriptionText)
         }
+        .alert("Unable to Load Transcripts", isPresented: Binding(
+            get: { loadErrorMessage != nil },
+            set: { if !$0 { loadErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { loadErrorMessage = nil }
+        } message: {
+            Text(loadErrorMessage ?? "The transcripts could not be loaded.")
+        }
         .onChange(of: showingTranscriptionCompletionAlert) { _, newValue in
             isShowingAlert = newValue
         }
@@ -189,6 +213,9 @@ struct TranscriptsView: View {
                 emptyStateView
             } else if filtered.isEmpty && filteredImported.isEmpty {
                 noResultsView
+            } else if let transcriptFullList {
+                // The full-list views carry their own date-filter banner and title.
+                transcriptFullListView(transcriptFullList)
             } else {
                 VStack(spacing: 0) {
                     if isDateFilterActive {
@@ -319,7 +346,7 @@ struct TranscriptsView: View {
     private var activeDateFilterBanner: some View {
         HStack {
             Image(systemName: "calendar")
-                .foregroundColor(.blue)
+                .foregroundColor(.bisonActionForeground)
             Text("\(dateFilterStart, format: .dateTime.month().day()) - \(dateFilterEnd, format: .dateTime.month().day())")
                 .font(.subheadline)
             Spacer()
@@ -364,12 +391,12 @@ struct TranscriptsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         showDateFilter = false
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Apply") {
+                    SheetConfirmButton(title: "Apply") {
                         isDateFilterActive = true
                         showDateFilter = false
                         refreshTrigger.toggle()
@@ -403,11 +430,12 @@ struct TranscriptsView: View {
                     }
 
                     if filtered.count > recentRecordings.count {
-                        NavigationLink {
-                            audioRecordingsFullListView
+                        Button {
+                            transcriptFullList = .audio
                         } label: {
                             moreRowView(remainingCount: filtered.count - recentRecordings.count)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -425,11 +453,12 @@ struct TranscriptsView: View {
                     }
 
                     if filteredImported.count > recentImportedTranscripts.count {
-                        NavigationLink {
-                            importedTranscriptsFullListView
+                        Button {
+                            transcriptFullList = .imported
                         } label: {
                             moreRowView(remainingCount: filteredImported.count - recentImportedTranscripts.count)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -443,7 +472,12 @@ struct TranscriptsView: View {
         .refreshable {
             loadRecordings()
         }
-        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)-\(searchText)")
+        // Deliberately excludes `searchText`. Identity is what SwiftUI uses to decide
+        // this is a *different* view, so having a keystroke change it tore down and
+        // rebuilt the whole list on every character — re-firing `onAppear` and the
+        // full reload behind it. Filter changes still reset the list; the `ForEach`
+        // already diffs rows by `objectID`, so search filters in place.
+        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)")
         .accessibilityIdentifier(BisonNotesAccessibilityID.transcriptList)
         #endif
     }
@@ -546,7 +580,12 @@ struct TranscriptsView: View {
         }
         .background(Color(.systemGroupedBackground))
         .refreshable { loadRecordings() }
-        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)-\(searchText)")
+        // Deliberately excludes `searchText`. Identity is what SwiftUI uses to decide
+        // this is a *different* view, so having a keystroke change it tore down and
+        // rebuilt the whole list on every character — re-firing `onAppear` and the
+        // full reload behind it. Filter changes still reset the list; the `ForEach`
+        // already diffs rows by `objectID`, so search filters in place.
+        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)")
         .accessibilityIdentifier(BisonNotesAccessibilityID.transcriptList)
     }
 
@@ -589,6 +628,30 @@ struct TranscriptsView: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint(isExpanded ? "Collapses the transcript archive." : "Expands the transcript archive inline.")
+    }
+
+    @ViewBuilder
+    private func transcriptFullListView(_ source: TranscriptListSource) -> some View {
+        Group {
+            switch source {
+            case .audio:
+                audioRecordingsFullListView
+            case .imported:
+                importedTranscriptsFullListView
+            }
+        }
+        #if !os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    transcriptFullList = nil
+                } label: {
+                    Label("Transcripts", systemImage: "chevron.backward")
+                }
+                .accessibilityIdentifier("bisonnotes.transcripts.full-list.back")
+            }
+        }
+        #endif
     }
 
     private var audioRecordingsFullListView: some View {
@@ -875,6 +938,7 @@ struct TranscriptsView: View {
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
+        .openInDetailHighlight(isOpenInDetail(recordingData.recording.id, selectedID: selectedTranscriptRecordingID), cornerRadius: 18)
         .accessibilityIdentifier(BisonNotesAccessibilityID.transcriptRowPrefix + recordingId)
     }
 
@@ -971,6 +1035,7 @@ struct TranscriptsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
+        .openInDetailHighlight(isOpenInDetail(recordingData.recording.id, selectedID: selectedTranscriptRecordingID), cornerRadius: 18)
         .accessibilityIdentifier(
             BisonNotesAccessibilityID.transcriptRowPrefix
                 + (
@@ -1144,9 +1209,114 @@ struct TranscriptsView: View {
         guard let recordingID = recording.id else { return }
         openWindow(id: NativeWindowID.transcript, value: recordingID)
         #else
-        selectedRecording = recording
+        guard let recordingID = recording.id?.uuidString else {
+            AppLog.shared.transcription("Edit Transcript tapped for a recording with no id", level: .error)
+            return
+        }
+        AppLog.shared.transcription(
+            "Edit Transcript tapped (alreadySelected=\(recordingID == selectedTranscriptRecordingID), " +
+                "unsavedEdits=\(unsavedEditsGuard.hasUnsavedChanges))",
+            level: .debug
+        )
+        // Tapping the transcript that is already selected must still show it:
+        // the list can be on screen with a selection left over.
+        if recordingID == selectedTranscriptRecordingID {
+            transcriptRevealToken &+= 1
+            return
+        }
+        if unsavedEditsGuard.hasUnsavedChanges {
+            // Opening another transcript replaces the editor in the detail
+            // column, so ask first rather than drop the edits.
+            pendingTranscriptRecordingID = recordingID
+            showingUnsavedEditsPrompt = true
+        } else {
+            selectedTranscriptRecordingID = recordingID
+            transcriptRevealToken &+= 1
+        }
         #endif
     }
+
+    #if !os(macOS)
+    private func openPendingTranscript() {
+        if let pendingTranscriptRecordingID {
+            selectedTranscriptRecordingID = pendingTranscriptRecordingID
+            transcriptRevealToken &+= 1
+        }
+        pendingTranscriptRecordingID = nil
+    }
+    #endif
+
+    // MARK: - Navigation
+
+    /// iOS and iPadOS show the list with the open transcript beside it at
+    /// regular width (iPhone Duo's inner display, iPad) and push it at compact
+    /// width. macOS opens transcripts in their own windows.
+    @ViewBuilder
+    private var navigationRoot: some View {
+        #if os(macOS)
+        AdaptiveNavigationWrapper {
+            mainContentView
+        }
+        #else
+        ListDetailSplitView(
+            selectionID: selectedTranscriptRecordingID,
+            revealToken: transcriptRevealToken,
+            dismissalStorageKey: "transcripts.detailDismissed",
+            // Leaving the editor with unsaved edits goes through its own
+            // Save/Discard prompt, whichever way the column was asked to change.
+            allowsLeavingDetail: { !unsavedEditsGuard.hasUnsavedChanges },
+            leaveRefused: { unsavedEditsGuard.requestClose() }
+        ) {
+            mainContentView
+        } detail: {
+            transcriptDetailColumn
+        }
+        .environment(\.unsavedEditsGuard, unsavedEditsGuard)
+        #endif
+    }
+
+    #if !os(macOS)
+    @ViewBuilder
+    private var transcriptDetailColumn: some View {
+        if let idString = selectedTranscriptRecordingID,
+           let recordingId = UUID(uuidString: idString),
+           let recording = appCoordinator.getRecording(id: recordingId) {
+            if let transcript = appCoordinator.getTranscriptData(for: recordingId) {
+                EditableTranscriptView(recording: recording, transcript: transcript, transcriptManager: TranscriptManager.shared)
+                    .environmentObject(appCoordinator)
+                    .environmentObject(recorderVM)
+                    // Fresh editor state for each transcript.
+                    .id(recordingId)
+                    .environment(\.embeddedDetailClose, EmbeddedDetailClose(id: "transcripts") { selectedTranscriptRecordingID = nil })
+            } else {
+                ContentUnavailableView(
+                    "No Transcript Yet",
+                    systemImage: "text.badge.plus",
+                    description: Text("This recording's transcript will appear here when transcription finishes.")
+                )
+            }
+        } else if selectedTranscriptRecordingID != nil {
+            ContentUnavailableView(
+                "Transcript Not Available",
+                systemImage: "doc.text.magnifyingglass",
+                description: Text("This recording could not be found.")
+            )
+            .onAppear {
+                // A selection restored from scene storage can name a recording
+                // that was deleted or merged since. Drop it rather than leave a
+                // dead detail open that has to be backed out of by hand.
+                AppLog.shared.transcription("Cleared a transcript selection whose recording no longer exists", level: .debug)
+                selectedTranscriptRecordingID = nil
+            }
+        } else {
+            ContentUnavailableView(
+                "Select a Transcript",
+                systemImage: "text.alignleft",
+                description: Text("Choose a transcript from the list to read and edit it here.")
+            )
+        }
+    }
+    #endif
 
     private func presentLocation(_ locationData: LocationData) {
         #if os(macOS)
@@ -1263,16 +1433,24 @@ struct TranscriptsView: View {
 
         let selectedEngine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? AIEngineType.mlxSwift.rawValue
         let selectedModel = UserDefaults.standard.string(forKey: "SelectedAIModel")
-        let recordingURL: URL
-        if let absoluteURL = appCoordinator.getAbsoluteURL(for: recording) {
-            recordingURL = absoluteURL
-        } else {
-            recordingURL = URL(fileURLWithPath: recording.recordingURL ?? "")
-        }
         let recordingName = recording.recordingName ?? "Unknown Recording"
 
         Task {
             do {
+                guard let storedRecording = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
+                    throw BackgroundProcessingError.recordingDeletedDuringProcessing
+                }
+                guard try appCoordinator.coreDataManager.fetchSummary(for: recordingId) == nil else {
+                    await MainActor.run {
+                        _ = generatingSummaryRecordingIds.remove(recordingId)
+                    }
+                    return
+                }
+                guard let recordingURL = appCoordinator.getAbsoluteURL(for: storedRecording) else {
+                    throw BackgroundProcessingError.fileNotFound(
+                        "The recording audio is unavailable for summary generation."
+                    )
+                }
                 try await BackgroundProcessingManager.shared.startSummarizationJob(
                     recordingURL: recordingURL,
                     recordingName: recordingName,
@@ -1284,6 +1462,7 @@ struct TranscriptsView: View {
                 AppLog.shared.summarization("Failed to queue summary job from TranscriptsView row: \(error)", level: .error)
                 await MainActor.run {
                     _ = generatingSummaryRecordingIds.remove(recordingId)
+                    loadErrorMessage = "The summary could not be started: \(error.localizedDescription)"
                 }
             }
         }
@@ -1344,65 +1523,69 @@ struct TranscriptsView: View {
 
     private func loadRecordings() {
         // Use Core Data to get recordings
-		let recordingsWithData = appCoordinator.getAllRecordingsWithData()
+		do {
+			let recordingsWithData = try appCoordinator.getAllRecordingsWithData()
 
-		// Deduplicate by resolved filename; prefer items with transcript and non-generic titles
-		var bestByFilename: [String: (recording: RecordingEntry, transcript: TranscriptData?)] = [:]
+			// Deduplicate by resolved filename; prefer items with transcript and non-generic titles
+			var bestByFilename: [String: (recording: RecordingEntry, transcript: TranscriptData?)] = [:]
 
-		func isGenericName(_ name: String) -> Bool {
-			if name.hasPrefix("recording_") { return true }
-			if name.hasPrefix("V20210426-") || name.hasPrefix("V20210427-") { return true }
-			if name.hasPrefix("apprecording-") { return true }
-			if name.hasPrefix("importedfile-recording_") { return true }
-			if name.count > 20 && (name.contains("1754") || name.contains("2025") || name.contains("2024")) { return true }
-			return false
-		}
-
-		func score(_ entry: (recording: RecordingEntry, transcript: TranscriptData?)) -> Int {
-			var s = 0
-			if entry.transcript != nil { s += 3 }
-			if let name = entry.recording.recordingName, !isGenericName(name) { s += 2 }
-			if entry.recording.summary != nil { s += 1 }
-			if entry.recording.duration > 0 { s += 1 }
-			return s
-		}
-
-		for rd in recordingsWithData {
-			let resolvedURL: URL?
-			if rd.recording.isArchived {
-				resolvedURL = appCoordinator.getAbsoluteURL(for: rd.recording)
-					?? appCoordinator.getStoredURL(for: rd.recording)
-			} else {
-				resolvedURL = appCoordinator.getAbsoluteURL(for: rd.recording)
+			func isGenericName(_ name: String) -> Bool {
+				if name.hasPrefix("recording_") { return true }
+				if name.hasPrefix("V20210426-") || name.hasPrefix("V20210427-") { return true }
+				if name.hasPrefix("apprecording-") { return true }
+				if name.hasPrefix("importedfile-recording_") { return true }
+				if name.count > 20 && (name.contains("1754") || name.contains("2025") || name.contains("2024")) { return true }
+				return false
 			}
-			guard let url = resolvedURL else { continue }
-			let key = url.lastPathComponent
-			let candidate = (recording: rd.recording, transcript: rd.transcript)
-			if let existing = bestByFilename[key] {
-				bestByFilename[key] = score(existing) >= score(candidate) ? existing : candidate
-			} else {
-				bestByFilename[key] = candidate
+
+			func score(_ entry: (recording: RecordingEntry, transcript: TranscriptData?)) -> Int {
+				var s = 0
+				if entry.transcript != nil { s += 3 }
+				if let name = entry.recording.recordingName, !isGenericName(name) { s += 2 }
+				if entry.recording.summary != nil { s += 1 }
+				if entry.recording.duration > 0 { s += 1 }
+				return s
 			}
-		}
 
-		let deduped = Array(bestByFilename.values)
-
-		// Separate imported transcripts from regular recordings
-		let (imported, regular) = deduped.reduce(into: (imported: [(RecordingEntry, TranscriptData?)](), regular: [(RecordingEntry, TranscriptData?)]())) { result, item in
-			// Check if this is an imported transcript (identified by audioQuality = "imported")
-			if item.recording.audioQuality == "imported" {
-				result.imported.append(item)
-			} else {
-				result.regular.append(item)
+			for rd in recordingsWithData {
+				let resolvedURL: URL?
+				if rd.recording.isArchived {
+					resolvedURL = appCoordinator.getAbsoluteURL(for: rd.recording)
+						?? appCoordinator.getStoredURL(for: rd.recording)
+				} else {
+					resolvedURL = appCoordinator.getAbsoluteURL(for: rd.recording)
+				}
+				guard let url = resolvedURL else { continue }
+				let key = url.lastPathComponent
+				let candidate = (recording: rd.recording, transcript: rd.transcript)
+				if let existing = bestByFilename[key] {
+					bestByFilename[key] = score(existing) >= score(candidate) ? existing : candidate
+				} else {
+					bestByFilename[key] = candidate
+				}
 			}
+
+			let deduped = Array(bestByFilename.values)
+
+			// Separate imported transcripts from regular recordings
+			let (imported, regular) = deduped.reduce(into: (imported: [(RecordingEntry, TranscriptData?)](), regular: [(RecordingEntry, TranscriptData?)]())) { result, item in
+				// Check if this is an imported transcript (identified by audioQuality = "imported")
+				if item.recording.audioQuality == "imported" {
+					result.imported.append(item)
+				} else {
+					result.regular.append(item)
+				}
+			}
+
+			// Sort by date (accessing tuple elements as $0.0 for RecordingEntry, $0.1 for TranscriptData)
+			recordings = regular.sorted { $0.0.recordingDate ?? Date() > $1.0.recordingDate ?? Date() }
+			importedTranscripts = imported.sorted { $0.0.recordingDate ?? Date() > $1.0.recordingDate ?? Date() }
+
+			// Geocode locations for all recordings (with rate limiting)
+			loadLocationAddressesBatch(for: recordings.map { $0.recording })
+		} catch {
+			loadErrorMessage = "Could not load transcripts: \(error.localizedDescription)"
 		}
-
-		// Sort by date (accessing tuple elements as $0.0 for RecordingEntry, $0.1 for TranscriptData)
-		recordings = regular.sorted { $0.0.recordingDate ?? Date() > $1.0.recordingDate ?? Date() }
-		importedTranscripts = imported.sorted { $0.0.recordingDate ?? Date() > $1.0.recordingDate ?? Date() }
-
-		// Geocode locations for all recordings (with rate limiting)
-		loadLocationAddressesBatch(for: recordings.map { $0.recording })
     }
 
     private func requestTranscriptDeletion(for recording: RecordingEntry, imported: Bool) {
@@ -1420,10 +1603,29 @@ struct TranscriptsView: View {
             // partial restore, or an older deletion path. They are still explicitly
             // deletable recording placeholders. For normal recordings, retain the
             // strict transcript-ID requirement.
-            let transcriptId = item.recording.transcript?.id
-                ?? appCoordinator.coreDataManager.getTranscript(for: recordingId)?.id
+            let transcriptId: UUID?
+            do {
+                if let cachedTranscriptId = item.recording.transcript?.id {
+                    transcriptId = cachedTranscriptId
+                } else {
+                    transcriptId = try appCoordinator.coreDataManager.fetchTranscript(for: recordingId)?.id
+                }
+            } catch {
+                loadErrorMessage = "Could not verify the transcript before deletion: \(error.localizedDescription)"
+                AppLog.shared.transcription("Transcript deletion lookup failed: \(error)", level: .error)
+                return nil
+            }
             if transcriptId == nil && !item.imported {
                 AppLog.shared.transcription("Cannot delete transcript: missing transcript ID", level: .error)
+                return nil
+            }
+
+            let summaryExists: Bool
+            do {
+                summaryExists = try hasSummary(for: item.recording, recordingId: recordingId)
+            } catch {
+                loadErrorMessage = "Could not verify the summary before deletion: \(error.localizedDescription)"
+                AppLog.shared.transcription("Summary deletion lookup failed: \(error)", level: .error)
                 return nil
             }
 
@@ -1432,7 +1634,7 @@ struct TranscriptsView: View {
                 transcriptId: transcriptId,
                 recordingName: item.recording.recordingName ?? (item.imported ? "Untitled Import" : "Unknown Recording"),
                 imported: item.imported,
-                hasSummary: hasSummary(for: item.recording, recordingId: recordingId)
+                hasSummary: summaryExists
             )
         }
         guard !requests.isEmpty else { return }
@@ -1450,33 +1652,45 @@ struct TranscriptsView: View {
     }
 
     private func deleteTranscript(_ request: TranscriptDeletionRequest) async {
-        guard let recording = appCoordinator.getRecording(id: request.recordingId) else {
-            AppLog.shared.transcription("Cannot delete transcript: recording no longer exists", level: .error)
-            return
-        }
-
-        let hasSummary = hasSummary(for: recording, recordingId: request.recordingId)
-        let shouldDeleteImportedRecording = request.imported && !hasSummary
-
-        if request.imported,
-           let recordingURL = appCoordinator.getAbsoluteURL(for: recording) {
-            try? FileManager.default.removeItem(at: recordingURL)
-            for ext in ["location", "recordingmeta"] {
-                let sidecarURL = recordingURL.deletingPathExtension().appendingPathExtension(ext)
-                try? FileManager.default.removeItem(at: sidecarURL)
-            }
-            AppLog.shared.transcription("Deleted temporary audio placeholder", level: .debug)
-        }
-
         do {
+            guard let recording = try appCoordinator.coreDataManager.fetchRecording(id: request.recordingId) else {
+                AppLog.shared.transcription("Cannot delete transcript: recording no longer exists", level: .error)
+                return
+            }
+            let recordingURL = request.imported ? appCoordinator.getAbsoluteURL(for: recording) : nil
+            let hasSummary = try hasSummary(for: recording, recordingId: request.recordingId)
+            let shouldDeleteImportedRecording = request.imported && !hasSummary
+
             if shouldDeleteImportedRecording {
-                appCoordinator.deleteRecording(id: request.recordingId)
+                try appCoordinator.deleteRecording(id: request.recordingId)
+                if let recordingURL {
+                    // The row is already gone, so a throw here would be swallowed
+                    // by the outer catch and the reload would drop the item from
+                    // the list, leaving audio on disk that this screen can no
+                    // longer reach. Report the retained file by name instead of
+                    // failing the whole deletion, and point at the orphaned-audio
+                    // cleanup in Advanced Troubleshooting, which is what can still
+                    // collect it.
+                    do {
+                        try deleteImportedAudioFiles(at: recordingURL)
+                    } catch {
+                        AppLog.shared.transcription(
+                            "Deleted the imported transcript row, but its audio was retained: "
+                                + "\(recordingURL.lastPathComponent) (\(error.localizedDescription)). "
+                                + "Use Advanced Troubleshooting > orphaned audio cleanup to remove it.",
+                            level: .fault
+                        )
+                    }
+                }
                 AppLog.shared.transcription("Deleted imported transcript and its recording entry")
             } else if request.imported {
                 try await appCoordinator.deleteImportedTranscriptPreservingSummary(
                     recordingId: request.recordingId,
                     transcriptId: request.transcriptId
                 )
+                if let recordingURL {
+                    try deleteImportedAudioFiles(at: recordingURL)
+                }
                 if request.transcriptId != nil {
                     AppLog.shared.transcription("Deleted imported transcript, preserved summary")
                 } else {
@@ -1493,10 +1707,22 @@ struct TranscriptsView: View {
         }
     }
 
-    private func hasSummary(for recording: RecordingEntry, recordingId: UUID) -> Bool {
-        appCoordinator.coreDataManager.getSummary(for: recordingId) != nil ||
+    private func hasSummary(for recording: RecordingEntry, recordingId: UUID) throws -> Bool {
+        try appCoordinator.coreDataManager.fetchSummary(for: recordingId) != nil ||
             recording.summary != nil ||
             recording.summaryId != nil
+    }
+
+    private func deleteImportedAudioFiles(at url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        for ext in ["location", "recordingmeta"] {
+            let sidecarURL = url.deletingPathExtension().appendingPathExtension(ext)
+            guard FileManager.default.fileExists(atPath: sidecarURL.path) else { continue }
+            try FileManager.default.removeItem(at: sidecarURL)
+        }
+        AppLog.shared.transcription("Deleted temporary audio placeholder", level: .debug)
     }
 
     func loadLocationDataForRecording(url: URL) -> LocationData? {
@@ -1571,9 +1797,8 @@ struct TranscriptsView: View {
         // Skip if this recording already has a queued or processing transcription job.
         guard !transcriptionStarter.hasActiveTranscriptionJob(for: recording, appCoordinator: appCoordinator) else { return }
 
-        // Ask the user whether to clean audio first; the dialog buttons route to TranscriptionStarter.
+        // The shared sheet owns cleanup choice, dismissal and transcription start.
         recordingPendingTranscription = recording
-        showingAudioCleanupPrompt = true
     }
 
     private func setupTranscriptionCompletionCallback() {
@@ -1624,6 +1849,11 @@ struct EditableTranscriptView: View {
     let transcript: TranscriptData
     let transcriptManager: TranscriptManager
     @Environment(\.dismiss) private var dismiss
+    /// Set when the editor sits in the Transcripts split's detail column.
+    @Environment(\.embeddedDetailClose) private var embeddedDetailClose
+    @Environment(\.unsavedEditsGuard) private var unsavedEditsGuard
+    /// Identifies this editor instance to `unsavedEditsGuard`.
+    @State private var unsavedEditsOwner = UUID()
     @Environment(\.nativeMacPresentationContext) private var presentationContext
     @EnvironmentObject var appCoordinator: AppDataCoordinator
     @State private var locationAddress: String?
@@ -1650,6 +1880,13 @@ struct EditableTranscriptView: View {
     @State private var isCleaningTranscript = false
     @State private var isCancellingTranscriptCleanup = false
     @State private var transcriptCleanupTask: Task<Void, Never>?
+    @State private var transcriptCleanupProgress: TranscriptCleanupProgress?
+    /// Why the manual cleanup was stopped without being cancelled: the app
+    /// went to the background, or a transcription job started.
+    @State private var transcriptCleanupPause: TranscriptCleanupWarning?
+    /// This recording's slice of the cleanup queue. Observing the whole queue
+    /// re-evaluated this editor on every passage of any recording's cleanup.
+    @State private var queuedCleanupStatus: TranscriptCleanupQueue.RecordingStatus?
     @State private var transcriptRepresentation: TranscriptRepresentation = .original
     @State private var summaryStateRefresh = false
     @State private var savedTranscriptSnapshot: TranscriptEditorSnapshot
@@ -1713,7 +1950,11 @@ struct EditableTranscriptView: View {
     }
 
     private var currentTranscriptSnapshot: TranscriptEditorSnapshot {
-        TranscriptEditorSnapshot(segments: editedSegments, speakerMappings: speakerMappings)
+        TranscriptEditorSnapshot(
+            segments: editedSegments,
+            speakerMappings: speakerMappings,
+            representation: transcriptRepresentation
+        )
     }
 
     private var isTranscriptDirty: Bool {
@@ -1745,20 +1986,32 @@ struct EditableTranscriptView: View {
         self.transcriptManager = transcriptManager
         self._editedSegments = State(initialValue: transcript.segments)
         self._speakerMappings = State(initialValue: transcript.speakerMappings)
-        self._transcriptRepresentation = State(initialValue: .original)
+        self._transcriptRepresentation = State(initialValue: transcript.selectedRepresentation)
         let initialName = recording.recordingName ?? transcript.recordingName
         self._editableRecordingName = State(initialValue: initialName)
         self._savedRecordingName = State(initialValue: initialName)
         self._savedTranscriptSnapshot = State(
             initialValue: TranscriptEditorSnapshot(
                 segments: transcript.segments,
-                speakerMappings: transcript.speakerMappings
+                speakerMappings: transcript.speakerMappings,
+                representation: transcript.selectedRepresentation
             )
         )
     }
 
-    var body: some View {
-        NavigationStack {
+    /// An embedded editor already sits in its column's navigation stack.
+    @ViewBuilder
+    private var editorNavigationContainer: some View {
+        if embeddedDetailClose != nil {
+            editorForm
+        } else {
+            NavigationStack {
+                editorForm
+            }
+        }
+    }
+
+    private var editorForm: some View {
             Group {
                 #if os(macOS)
                 // Native macOS needs one explicit scroll owner for the full
@@ -1798,15 +2051,26 @@ struct EditableTranscriptView: View {
                     }
                 }
                 #else
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) {
+                    SheetCancelButton { requestClose() }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     transcriptSaveButton
                 }
                 #endif
             }
-        }
+            #if !os(macOS)
+            // In a pushed column the system Back would skip the unsaved-edits
+            // prompt (and so would its swipe); Cancel is the way back instead.
+            .navigationBarBackButtonHidden(embeddedDetailClose != nil)
+            // Hiding Back does not reliably stop the edge swipe in a collapsed
+            // split view, and a completed swipe destroys unsaved edits.
+            .background(InteractivePopDisabler(isDisabled: embeddedDetailClose != nil))
+            #endif
+    }
+
+    private var editorContent: some View {
+        editorNavigationContainer
         #if os(macOS)
         .focusedSceneValue(
             \.transcriptSaveAction,
@@ -1826,6 +2090,7 @@ struct EditableTranscriptView: View {
                 .frame(width: 0, height: 0)
             }
         }
+        #endif
         // A windowed editor is protected by NativeMacWindowCloseGuard, but a sheet
         // has no equivalent: Escape on macOS and swipe-down on iOS both dismiss
         // straight past the confirmation below. Block those while edits are
@@ -1854,7 +2119,6 @@ struct EditableTranscriptView: View {
         } message: {
             Text("Your transcript changes have not been saved.")
         }
-        #endif
         .alert("Rerun Transcription", isPresented: $showingRerunAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Rerun", role: .destructive) {
@@ -1867,7 +2131,11 @@ struct EditableTranscriptView: View {
         .alert("Transcript Saved", isPresented: $showingSaveSuccessAlert) {
             Button("OK") {
                 showingSaveSuccessAlert = false
-                dismiss()
+                // A sheet closes after saving; a column keeps the transcript
+                // on screen.
+                if embeddedDetailClose == nil {
+                    dismiss()
+                }
             }
         } message: {
             Text("Your transcript changes have been saved.")
@@ -1973,12 +2241,9 @@ struct EditableTranscriptView: View {
                 if let warningMessage = userInfo["transcriptCleanupWarning"] as? String {
                     transcriptCleanupWarningMessage = warningMessage
                 }
-                let shouldSelectCleaned = userInfo["transcriptCleanupWarning"] == nil
-                    && recording.id.flatMap({ appCoordinator.getTranscriptData(for: $0) })?.hasCleanedText == true
-                refreshTranscriptFromCoreData(
-                    replacingUnsavedEdits: true,
-                    preferredRepresentation: shouldSelectCleaned ? .cleaned : .original
-                )
+                // A transcription saves raw text; its cleanup is queued and
+                // switches the view itself via `didFinishNotification`.
+                refreshTranscriptFromCoreData(replacingUnsavedEdits: true)
                 isRerunningTranscription = false
                 AppLog.shared.transcription("Transcript UI updated with rerun results from notification")
                 NotificationCenter.default.post(name: NSNotification.Name("TranscriptReplacementCompleted"), object: nil)
@@ -1989,10 +2254,99 @@ struct EditableTranscriptView: View {
         }
         .onAppear {
             refreshTranscriptFromCoreData()
+            if let recordingId = recording.id {
+                TranscriptCleanupQueue.shared.beginViewing(recordingId: recordingId)
+            }
+            refreshQueuedCleanupStatus()
         }
         .onDisappear {
             transcriptCleanupTask?.cancel()
+            if let recordingId = recording.id {
+                TranscriptCleanupQueue.shared.endViewing(recordingId: recordingId)
+            }
         }
+    }
+
+    /// Transcript cleanup observers, split from `editorContent` so the
+    /// modifier chain stays within what the type checker can solve.
+    var body: some View {
+        editorContent
+        .onAppear {
+            unsavedEditsGuard?.register(
+                owner: unsavedEditsOwner,
+                save: saveForSelectionChange,
+                requestClose: { requestClose() }
+            )
+            unsavedEditsGuard?.update(owner: unsavedEditsOwner, hasUnsavedChanges: isTranscriptDirty)
+        }
+        .onDisappear {
+            unsavedEditsGuard?.unregister(owner: unsavedEditsOwner)
+        }
+        .onChange(of: isTranscriptDirty) { _, dirty in
+            unsavedEditsGuard?.update(owner: unsavedEditsOwner, hasUnsavedChanges: dirty)
+        }
+        .onReceive(TranscriptCleanupQueue.shared.objectWillChange) { _ in
+            // `objectWillChange` fires before the change lands; read it after.
+            // The editor's body re-evaluates only when this recording's
+            // status actually differs.
+            Task { @MainActor in
+                refreshQueuedCleanupStatus()
+                pauseManualCleanupIfBlocked()
+            }
+        }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.didEnterBackgroundNotification)) { _ in
+            // iOS refuses GPU work from a backgrounded app; stop cleanly and
+            // keep the checkpoint rather than let generation fail midway.
+            guard isCleaningTranscript else { return }
+            transcriptCleanupPause = .paused
+            transcriptCleanupTask?.cancel()
+        }
+        #endif
+        .onReceive(NotificationCenter.default.publisher(for: TranscriptCleanupQueue.didFinishNotification)) { notification in
+            guard let userInfo = notification.userInfo,
+                  let finishedID = userInfo["recordingId"] as? UUID,
+                  finishedID == recording.id else {
+                return
+            }
+            if let warning = userInfo["warning"] as? String {
+                transcriptCleanupWarningMessage = warning
+            }
+            if userInfo["cleaned"] as? Bool == true {
+                if isTranscriptDirty {
+                    adoptQueuedCleanupKeepingEdits()
+                } else {
+                    refreshTranscriptFromCoreData()
+                }
+            }
+        }
+    }
+
+    /// A queued cleanup saved while the editor holds unsaved edits. A refresh
+    /// would decline to replace those edits, and the next Save would then write
+    /// the pre-cleanup segments back over the whole cleaned result. Instead,
+    /// carry each cleaned value onto every segment the user has not changed,
+    /// and re-baseline against what is now stored so the edits stay unsaved.
+    private func adoptQueuedCleanupKeepingEdits() {
+        guard let recordingId = recording.id,
+              let stored = appCoordinator.getTranscriptData(for: recordingId) else {
+            return
+        }
+        let storedByID = Dictionary(
+            stored.segments.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        editedSegments = editedSegments.map { segment in
+            guard let match = storedByID[segment.id], match.text == segment.text else {
+                return segment
+            }
+            return segment.withCleanup(match.cleanup)
+        }
+        savedTranscriptSnapshot = TranscriptEditorSnapshot(
+            segments: stored.segments,
+            speakerMappings: stored.speakerMappings,
+            representation: stored.selectedRepresentation
+        )
     }
 
     @ViewBuilder
@@ -2000,12 +2354,14 @@ struct EditableTranscriptView: View {
         #if os(macOS)
         Button("Save", action: saveAndClose)
             .fontWeight(.semibold)
+            .foregroundStyle(.primary)
             .disabled(!isTranscriptDirty || isSaving)
             .accessibilityIdentifier(BisonNotesAccessibilityID.transcriptSaveButton)
             .accessibilityHint("Saves transcript changes and closes this window.")
         #else
-        Button("Save", action: saveForMobile)
+        SheetConfirmButton(title: "Save", action: saveForMobile)
             .fontWeight(.semibold)
+            .tint(.primary)
             .disabled(isSaving || isReloadingTranscript)
             .accessibilityIdentifier(BisonNotesAccessibilityID.transcriptSaveButton)
         #endif
@@ -2113,6 +2469,7 @@ struct EditableTranscriptView: View {
                     .foregroundColor(.secondary)
             }
 
+            BetaGated(.transcriptCleanup) {
             HStack {
                 Button {
                     cleanTranscript()
@@ -2124,6 +2481,7 @@ struct EditableTranscriptView: View {
                         } else {
                             Image(systemName: "wand.and.stars")
                             Text("Clean up English transcript")
+                            BetaBadge()
                         }
                         Spacer()
                     }
@@ -2145,11 +2503,11 @@ struct EditableTranscriptView: View {
                     .disabled(transcriptCleanupModelManager.isDownloading)
                 }
             }
+            }
 
             if isCleaningTranscript {
                 HStack(spacing: 12) {
-                    ProgressView()
-                        .accessibilityLabel("Transcript cleanup in progress")
+                    transcriptCleanupProgressView(transcriptCleanupProgress, label: "Cleaning")
                     Button("Cancel") {
                         isCancellingTranscriptCleanup = true
                         transcriptCleanupTask?.cancel()
@@ -2157,30 +2515,68 @@ struct EditableTranscriptView: View {
                     .buttonStyle(.bordered)
                     .disabled(isCancellingTranscriptCleanup)
                 }
-            } else if transcriptCleanupModelManager.state != .ready {
+            } else if let recordingId = recording.id, let queuedCleanupStatus {
+                HStack(spacing: 12) {
+                    transcriptCleanupProgressView(
+                        queuedCleanupStatus.progress,
+                        label: queuedCleanupStatus.isActive
+                            ? "Cleaning automatically"
+                            : "Automatic cleanup queued"
+                    )
+                    Button("Cancel") {
+                        TranscriptCleanupQueue.shared.cancel(recordingId: recordingId)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else if BetaFeatures.isEnabled(.transcriptCleanup),
+                      transcriptCleanupModelManager.state != .ready {
                 Text(transcriptCleanupModelManager.statusDescription)
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            HStack {
-                Button {
-                    copySelectedTranscriptText()
-                } label: {
-                    Label("Copy \(transcriptRepresentation.title)", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
-
-                ShareLink(item: selectedRepresentationText) {
-                    Label("Share \(transcriptRepresentation.title)", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(.bordered)
+            ViewThatFits(in: .horizontal) {
+                HStack { transcriptTextActions }
+                VStack(alignment: .leading) { transcriptTextActions }
             }
         } header: {
             Text("Transcript Text")
         } footer: {
-            Text("Automatic cleanup and summaries use the original text. Cleanup is on-device and English only.")
+            if BetaFeatures.isEnabled(.transcriptCleanup) {
+                Text("Automatic cleanup uses the original text. Summaries use the version you save here, so saving Cleaned sends the cleaned text to your summary engine. Cleanup is on-device and English only.")
+            } else if transcript.hasCleanedText {
+                Text("Summaries use the version you save here, so saving Cleaned sends the cleaned text to your summary engine.")
+            }
         }
+    }
+
+    @ViewBuilder
+    private var transcriptTextActions: some View {
+        Button {
+            copySelectedTranscriptText()
+        } label: {
+            Label("Copy", systemImage: "doc.on.doc")
+                .labelStyle(.titleAndIcon)
+                .fixedSize()
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(LibraryIconButtonStyle())
+        .foregroundStyle(Color.bisonActionForeground)
+        .accessibilityLabel("Copy \(transcriptRepresentation.title)")
+        .accessibilityIdentifier("bisonnotes.transcript.copy")
+
+        ShareLink(item: selectedRepresentationText) {
+            Label("Share", systemImage: "square.and.arrow.up")
+                .labelStyle(.titleAndIcon)
+                .fixedSize()
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(LibraryIconButtonStyle())
+        .foregroundStyle(Color.bisonActionForeground)
+        .accessibilityLabel("Share \(transcriptRepresentation.title)")
+        .accessibilityIdentifier("bisonnotes.transcript.share")
     }
 
     private var recordingTitleEditor: some View {
@@ -2213,7 +2609,7 @@ struct EditableTranscriptView: View {
                             Text("Generating Summary…")
                         } else if hasSummary {
                             Image(systemName: "doc.text.fill")
-                                .foregroundColor(.blue)
+                                .foregroundColor(.bisonActionForeground)
                             Text("View Summary")
                         } else {
                             Image(systemName: "doc.text.magnifyingglass")
@@ -2251,6 +2647,11 @@ struct EditableTranscriptView: View {
                 summaryData: enhancedSummary
             )
             .environmentObject(appCoordinator)
+            // This is a modal sheet, not a split-view column. Without the
+            // reset it inherits the embedded editor's close action, drops its
+            // own navigation stack and Done button, and a delete would clear
+            // the transcript selection behind unsaved edits.
+            .environment(\.embeddedDetailClose, nil)
         } else {
             VStack(spacing: 16) {
                 Image(systemName: "doc.text.magnifyingglass")
@@ -2273,16 +2674,26 @@ struct EditableTranscriptView: View {
 
         let selectedEngine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? AIEngineType.mlxSwift.rawValue
         let selectedModel = UserDefaults.standard.string(forKey: "SelectedAIModel")
-        let recordingURL: URL
-        if let absoluteURL = appCoordinator.getAbsoluteURL(for: recording) {
-            recordingURL = absoluteURL
-        } else {
-            recordingURL = URL(fileURLWithPath: recording.recordingURL ?? "")
-        }
         let recordingName = recording.recordingName ?? "Unknown Recording"
 
         Task {
             do {
+                guard let recordingId = recording.id,
+                      let storedRecording = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
+                    throw BackgroundProcessingError.recordingDeletedDuringProcessing
+                }
+                guard try appCoordinator.coreDataManager.fetchSummary(for: recordingId) == nil else {
+                    await MainActor.run {
+                        isGeneratingSummary = false
+                        showSummarySheet = true
+                    }
+                    return
+                }
+                guard let recordingURL = appCoordinator.getAbsoluteURL(for: storedRecording) else {
+                    throw BackgroundProcessingError.fileNotFound(
+                        "The recording audio is unavailable for summary generation."
+                    )
+                }
                 try await BackgroundProcessingManager.shared.startSummarizationJob(
                     recordingURL: recordingURL,
                     recordingName: recordingName,
@@ -2319,7 +2730,40 @@ struct EditableTranscriptView: View {
         }
     }
 
-    #if os(macOS)
+    /// Cancel: asks before discarding unsaved edits, otherwise closes.
+    private func requestClose() {
+        if isTranscriptDirty && !isSaving {
+            showingCloseConfirmation = true
+        } else {
+            closeEditor()
+        }
+    }
+
+    /// Closes the sheet or window, or clears the split's selection when
+    /// embedded in a column.
+    private func closeEditor() {
+        if let embeddedDetailClose {
+            embeddedDetailClose()
+        } else {
+            dismiss()
+        }
+    }
+
+    /// Saves without closing, for the list's "Save Changes" before it opens
+    /// another transcript. False when the save failed; the error alert shows.
+    private func saveForSelectionChange() -> Bool {
+        guard !isSaving, !isReloadingTranscript else { return false }
+        isSaving = true
+        let didSave = saveTranscript()
+        isSaving = false
+        guard didSave else {
+            showingSaveErrorAlert = true
+            return false
+        }
+        savedTranscriptSnapshot = currentTranscriptSnapshot
+        return true
+    }
+
     private func saveAndClose() {
         guard !isSaving, isTranscriptDirty else { return }
 
@@ -2346,10 +2790,9 @@ struct EditableTranscriptView: View {
         showingCloseConfirmation = false
         isClosingAfterDecision = true
         DispatchQueue.main.async {
-            dismiss()
+            closeEditor()
         }
     }
-    #endif
 
     private func saveTranscript() -> Bool {
         guard let recordingId = recording.id else {
@@ -2358,23 +2801,83 @@ struct EditableTranscriptView: View {
             return false
         }
 
-        let transcriptId = appCoordinator.addTranscript(
-            for: recordingId,
-            segments: editedSegments,
-            speakerMappings: speakerMappings,
-            engine: transcript.engine,
-            processingTime: transcript.processingTime,
-            confidence: transcript.confidence
-        )
-
-        if let transcriptId {
+        do {
+            guard let transcriptId = try appCoordinator.addTranscript(
+                for: recordingId,
+                segments: editedSegments,
+                speakerMappings: speakerMappings,
+                engine: transcript.engine,
+                processingTime: transcript.processingTime,
+                confidence: transcript.confidence,
+                selectedRepresentation: transcriptRepresentation
+            ) else {
+                saveErrorMessage = "We couldn't save your transcript changes because no transcript was produced."
+                return false
+            }
             AppLog.shared.transcription("Saved edited transcript with ID: \(transcriptId)")
             NotificationCenter.default.post(name: NSNotification.Name("TranscriptionCompleted"), object: nil)
             return true
-        } else {
-            AppLog.shared.transcription("Failed to save edited transcript", level: .error)
+        } catch {
+            AppLog.shared.transcription("Failed to save edited transcript: \(error)", level: .error)
             saveErrorMessage = "We couldn't save your transcript changes. Please try again."
             return false
+        }
+    }
+
+    /// "Cleaning… 12 of 40 passages" with a determinate bar once the run has
+    /// planned its passages, and an indeterminate spinner before that.
+    @ViewBuilder
+    private func transcriptCleanupProgressView(_ progress: TranscriptCleanupProgress?, label: String) -> some View {
+        if let progress, progress.totalPieces > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: progress.fractionCompleted)
+                Text("\(label)… \(progress.completedPieces) of \(progress.totalPieces) passages")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Transcript cleanup in progress")
+            .accessibilityValue("\(progress.completedPieces) of \(progress.totalPieces) passages")
+        } else {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("\(label)…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Transcript cleanup in progress")
+        }
+    }
+
+    /// S1-mini never runs beside a transcription's ASR and speaker-label
+    /// models — a background job or a direct fallback, which the queue counts
+    /// — nor beside a recording's audio engine and live-transcription models.
+    /// The automatic queue pauses the same way.
+    private func pauseManualCleanupIfBlocked() {
+        guard isCleaningTranscript,
+              transcriptCleanupPause == nil,
+              let reason = Self.cleanupBlockingActivity() else {
+            return
+        }
+        transcriptCleanupPause = reason
+        transcriptCleanupTask?.cancel()
+    }
+
+    /// Why S1-mini may not run now, or nil when it may.
+    private static func cleanupBlockingActivity() -> TranscriptCleanupWarning? {
+        let queue = TranscriptCleanupQueue.shared
+        if queue.isTranscriptionRunning { return .waitingForTranscription }
+        if queue.isRecordingActive { return .waitingForRecording }
+        return nil
+    }
+
+    /// Writes state only when this recording's queue status changed, so other
+    /// recordings' progress never re-evaluates this editor.
+    private func refreshQueuedCleanupStatus() {
+        let status = recording.id.flatMap { TranscriptCleanupQueue.shared.status(for: $0) }
+        if status != queuedCleanupStatus {
+            queuedCleanupStatus = status
         }
     }
 
@@ -2404,68 +2907,139 @@ struct EditableTranscriptView: View {
             transcriptCleanupWarningMessage = "This transcript is missing a recording identifier."
             return
         }
+        if let blocking = Self.cleanupBlockingActivity() {
+            transcriptCleanupWarningMessage = blocking.userVisibleMessage
+            return
+        }
 
-        let sourceTranscript = appCoordinator.getTranscriptData(for: recordingId) ?? transcript
+        let sourceTranscript: TranscriptData
+        do {
+            sourceTranscript = try appCoordinator.coreDataManager.fetchTranscriptData(for: recordingId) ?? transcript
+        } catch {
+            transcriptCleanupWarningMessage = "The original transcript could not be read. No cleanup was saved."
+            AppLog.shared.transcription("Could not read transcript before cleanup: \(error)", level: .error)
+            return
+        }
         let sourceSnapshot = TranscriptCleanupSourceSnapshot(transcript: sourceTranscript)
         let sourceSegments = editedSegments
         let sourceMappings = speakerMappings
         let sourceEditorSnapshot = TranscriptEditorSnapshot(
             segments: sourceSegments,
-            speakerMappings: sourceMappings
+            speakerMappings: sourceMappings,
+            representation: transcriptRepresentation
         )
+        // A cleanup started here supersedes one queued for this recording.
+        // The queue keeps its checkpoint, so this run starts from its progress.
+        // If this run saves nothing, the automatic one is handed back.
+        let supersededIntent = TranscriptCleanupQueue.shared.cancel(recordingId: recordingId)
+        let checkpoint = TranscriptCleanupCheckpointStore.checkpoint(for: recordingId)
         isCleaningTranscript = true
         isCancellingTranscriptCleanup = false
+        transcriptCleanupPause = nil
+        transcriptCleanupProgress = nil
 
         transcriptCleanupTask = Task { @MainActor in
+            // Every exit that publishes nothing hands a superseded automatic
+            // cleanup back to the queue, unless the saved transcript changed —
+            // that intent no longer applies — or the user tapped Cancel, which
+            // means stop cleaning this recording, not switch to the queue.
+            var handsBackSupersededIntent = true
             defer {
+                if handsBackSupersededIntent, !isCancellingTranscriptCleanup, let supersededIntent {
+                    TranscriptCleanupQueue.shared.restore(supersededIntent)
+                }
                 transcriptCleanupTask = nil
                 isCleaningTranscript = false
                 isCancellingTranscriptCleanup = false
+                transcriptCleanupProgress = nil
             }
 
             let result = await TranscriptCleanupCoordinator.shared.clean(
                 segments: sourceSegments,
-                configuration: .manual(confirmedEnglish: true)
+                configuration: .manual(confirmedEnglish: true),
+                checkpoint: checkpoint,
+                progress: { update in
+                    Task { @MainActor in
+                        guard isCleaningTranscript else { return }
+                        transcriptCleanupProgress = update
+                    }
+                }
             )
 
+            if let pause = transcriptCleanupPause, !isCancellingTranscriptCleanup {
+                // Stopped because iOS refuses GPU work in the background, or
+                // because a transcription or recording started. The checkpoint keeps
+                // every finished passage for the next tap.
+                transcriptCleanupWarningMessage = pause.userVisibleMessage
+                return
+            }
             guard !Task.isCancelled else {
                 transcriptCleanupWarningMessage = TranscriptCleanupWarning.cancelled.userVisibleMessage
                 return
             }
 
-            guard let currentTranscript = appCoordinator.getTranscriptData(for: recordingId),
+            let currentTranscript: TranscriptData
+            do {
+                guard let loadedTranscript = try appCoordinator.coreDataManager.fetchTranscriptData(for: recordingId) else {
+                    transcriptCleanupWarningMessage = "The original transcript could not be read. No cleanup was saved."
+                    return
+                }
+                currentTranscript = loadedTranscript
+            } catch {
+                transcriptCleanupWarningMessage = "The original transcript could not be read. No cleanup was saved."
+                AppLog.shared.transcription("Could not reread transcript before cleanup save: \(error)", level: .error)
+                return
+            }
+            guard
                   sourceSnapshot.matches(currentTranscript) else {
                 transcriptCleanupWarningMessage = TranscriptCleanupWarning.staleResult.userVisibleMessage
+                handsBackSupersededIntent = false
                 return
             }
 
-            guard result.warning == nil else {
-                transcriptCleanupWarningMessage = result.warning?.userVisibleMessage
+            if let warning = result.warning, !warning.keepsCleanedResult {
+                transcriptCleanupWarningMessage = warning.userVisibleMessage
                 return
             }
 
-            guard currentTranscriptSnapshot == sourceEditorSnapshot else {
+            // Switching versions while cleanup runs is not an edit it would lose.
+            guard currentTranscriptSnapshot.hasSameContent(as: sourceEditorSnapshot) else {
                 transcriptCleanupWarningMessage = TranscriptCleanupWarning.staleResult.userVisibleMessage
                 return
             }
 
-            let transcriptId = appCoordinator.addTranscript(
-                for: recordingId,
-                segments: result.segments,
-                speakerMappings: sourceMappings,
-                engine: currentTranscript.engine,
-                processingTime: currentTranscript.processingTime,
-                confidence: currentTranscript.confidence
-            )
-            guard transcriptId != nil else {
+            do {
+                guard try appCoordinator.addTranscript(
+                    for: recordingId,
+                    segments: result.segments,
+                    speakerMappings: sourceMappings,
+                    engine: currentTranscript.engine,
+                    processingTime: currentTranscript.processingTime,
+                    confidence: currentTranscript.confidence,
+                    // The view switches to the result, so summaries follow it.
+                    selectedRepresentation: .cleaned
+                ) != nil else {
+                    transcriptCleanupWarningMessage = "The cleaned transcript could not be saved. The original transcript was kept."
+                    return
+                }
+            } catch {
                 transcriptCleanupWarningMessage = "The cleaned transcript could not be saved. The original transcript was kept."
+                AppLog.shared.transcription("Could not save cleaned transcript: \(error)", level: .error)
                 return
             }
 
+            handsBackSupersededIntent = false
             editedSegments = result.segments
             speakerMappings = sourceMappings
-            savedTranscriptSnapshot = currentTranscriptSnapshot
             transcriptRepresentation = .cleaned
+            savedTranscriptSnapshot = currentTranscriptSnapshot
+            // Some passages kept their original text; say so.
+            transcriptCleanupWarningMessage = result.warning?.userVisibleMessage
+            // Passages that failed for a reason that may pass are not in the
+            // checkpoint; keeping it lets the next tap retry only those.
+            if result.retryablePieceCount == 0 {
+                await checkpoint.remove()
+            }
             NotificationCenter.default.post(name: NSNotification.Name("TranscriptionCompleted"), object: nil)
         }
     }
@@ -2496,7 +3070,7 @@ struct EditableTranscriptView: View {
                         object: nil,
                         userInfo: ["recordingId": recordingId, "newName": trimmedName]
                     )
-                    AppLog.shared.transcription("Updated recording title from transcript editor to: \(trimmedName)")
+                    AppLog.shared.transcription("Updated recording title from transcript editor: \(LogPrivacy.describe(trimmedName))")
                 }
             } catch {
                 await MainActor.run {
@@ -2516,13 +3090,15 @@ struct EditableTranscriptView: View {
         Task {
             let rerunCleanupConfiguration = TranscriptCleanupConfiguration.automatic()
             let rerunCleanupEnabled = rerunCleanupConfiguration.enabled
-            // Deliberately non-optional, the way TranscriptionStarter builds it:
-            // a recording with no transcript yet has a snapshot whose `matches`
-            // returns true for "still no transcript", so "there was nothing here
-            // to begin with" is not mistaken for "the source changed".
-            let rerunSourceSnapshot = TranscriptCleanupSourceSnapshot(
-                transcript: recording.id.flatMap { appCoordinator.getTranscriptData(for: $0) }
-            )
+            guard recording.id != nil else {
+                await MainActor.run {
+                    saveErrorMessage = "The transcription rerun could not start because the recording has no durable identity."
+                    showingSaveErrorAlert = true
+                    isRerunningTranscription = false
+                }
+                return
+            }
+
             do {
                 // Get the currently configured transcription engine
                 let selectedEngine = TranscriptionEngine(rawValue: UserDefaults.standard.string(forKey: "selectedTranscriptionEngine") ?? TranscriptionEngine.fluidAudio.rawValue) ?? .fluidAudio
@@ -2555,6 +3131,19 @@ struct EditableTranscriptView: View {
             } catch {
                 AppLog.shared.transcription("Failed to start transcription rerun job: \(error)", level: .error)
 
+                if isPersistenceBoundaryFailure(error) {
+                    AppLog.shared.transcription(
+                        "Withholding direct rerun fallback because the persistence boundary failed",
+                        level: .fault
+                    )
+                    await MainActor.run {
+                        saveErrorMessage = "The transcription job could not be saved. The previous transcript was kept."
+                        showingSaveErrorAlert = true
+                        isRerunningTranscription = false
+                    }
+                    return
+                }
+
                 // Fallback to direct transcription if background processing fails
                 AppLog.shared.transcription("Falling back to direct transcription for rerun...", level: .debug)
                 do {
@@ -2575,14 +3164,12 @@ struct EditableTranscriptView: View {
                     let result = try await enhancedTranscriptionManager.transcribeAudioFile(
                         at: recordingURL,
                         using: selectedEngine,
-                        recordingId: recordingId,
-                        performTranscriptCleanup: rerunCleanupEnabled,
-                        transcriptCleanupConfiguration: rerunCleanupConfiguration
+                        recordingId: recordingId
                     )
 
                     // The recording itself being gone is the only reason to drop
                     // a completed rerun: there is nothing left to attach it to.
-                    guard appCoordinator.getRecording(id: recordingId) != nil else {
+                    guard try appCoordinator.coreDataManager.fetchRecording(id: recordingId) != nil else {
                         await MainActor.run {
                             // Nothing to do with cleanup, which may not even be
                             // turned on: the whole rerun has nowhere to be saved.
@@ -2599,34 +3186,25 @@ struct EditableTranscriptView: View {
                         return
                     }
 
-                    // Only the derived cleanup can go stale. Matching
-                    // TranscriptionStarter and BackgroundProcessingManager, the
-                    // ASR rerun is still saved — uncleaned — and the staleness
-                    // is reported as a warning rather than throwing the work away.
-                    let isRerunCleanupStale = rerunCleanupEnabled
-                        && !rerunSourceSnapshot.matches(appCoordinator.getTranscriptData(for: recordingId))
-                    if isRerunCleanupStale {
-                        AppLog.shared.transcription(
-                            "Discarded stale direct rerun cleanup result, keeping uncleaned transcript: "
-                                + "recording=\(recordingId.uuidString)",
-                            level: .info
-                        )
-                    }
+                    // Model-free checks only; the cleanup itself is queued
+                    // after the raw rerun below is saved.
+                    let rerunCleanupRequest = await TranscriptCleanupCoordinator.shared.automaticRequest(
+                        segments: result.segments,
+                        enabled: rerunCleanupEnabled,
+                        languageCode: result.languageCode
+                    )
+                    let rerunCleanupWarning = rerunCleanupRequest.warning
 
                     AppLog.shared.transcription("Transcription rerun result: success=\(result.success), textLength=\(result.fullText.count)", level: .debug)
 
                     if result.success && !result.fullText.isEmpty {
-                        // The warning says the cleaned result was discarded, so
-                        // it must not be persisted with the ASR segments.
-                        // `with` does not carry `speakerLabelWarning` forward on
-                        // its own, so it is passed through explicitly.
-                        let rerunResult = isRerunCleanupStale
-                            ? result.with(
-                                speakerLabelWarning: result.speakerLabelWarning,
-                                transcriptCleanupWarning: .staleResult,
-                                segments: result.segments.map { $0.withCleanup(nil) }
-                            )
-                            : result
+                        // Raw ASR text. `with` does not carry
+                        // `speakerLabelWarning` forward on its own, so it is
+                        // passed through explicitly.
+                        let rerunResult = result.with(
+                            speakerLabelWarning: result.speakerLabelWarning,
+                            transcriptCleanupWarning: rerunCleanupWarning
+                        )
                         let replacement = TranscriptRerunReplacement(
                             result: rerunResult,
                             engine: selectedEngine
@@ -2635,8 +3213,12 @@ struct EditableTranscriptView: View {
                         try await MainActor.run {
                             try Task.checkCancellation()
                             // Save the new transcript to Core Data first (this will replace the existing transcript)
-                            saveNewTranscriptToCoreData(
+                            try saveNewTranscriptToCoreData(
                                 replacement: replacement
+                            )
+                            TranscriptCleanupQueue.shared.transcriptSaved(
+                                recordingId: recordingId,
+                                request: rerunCleanupRequest
                             )
 
                             AppLog.shared.transcription("Transcript UI updated with rerun results")
@@ -2649,6 +3231,10 @@ struct EditableTranscriptView: View {
                     }
                 } catch {
                     AppLog.shared.transcription("Fallback transcription rerun also failed: \(error)", level: .error)
+                    await MainActor.run {
+                        saveErrorMessage = "The transcription rerun could not be saved. The previous transcript was kept."
+                        showingSaveErrorAlert = true
+                    }
                 }
 
                 await MainActor.run {
@@ -2688,10 +3274,7 @@ struct EditableTranscriptView: View {
                     }
                     self.updateVisibleTranscript(
                         with: transcriptData,
-                        replacingUnsavedEdits: true,
-                        preferredRepresentation: cleanupWarning == nil && transcriptData.hasCleanedText
-                            ? .cleaned
-                            : .original
+                        replacingUnsavedEdits: true
                     )
                     self.isRerunningTranscription = false
 
@@ -2722,65 +3305,48 @@ struct EditableTranscriptView: View {
 
     private func saveNewTranscriptToCoreData(
         replacement: TranscriptRerunReplacement
-    ) {
+    ) throws {
         AppLog.shared.transcription("Saving new transcript to Core Data...", level: .debug)
 
         // We need to find and update the existing transcript in Core Data
         guard let recordingURL = appCoordinator.getAbsoluteURL(for: recording) else {
-            AppLog.shared.transcription("Invalid recording URL for Core Data save", level: .error)
-            return
+            throw BackgroundProcessingError.processingFailed("Invalid recording URL for Core Data save")
         }
 
         // Use the app coordinator from environment
         let coordinator = appCoordinator
 
-        // Find the recording entry
-        if let recordingEntry = coordinator.getRecording(url: recordingURL),
-           let recordingId = recordingEntry.id {
-
-            // For rerun transcriptions, we'll replace the existing transcript
-            // The Core Data system will update the existing transcript instead of creating a new one
-            AppLog.shared.transcription("Replacing transcript for recording ID: \(recordingId)", level: .debug)
-
-            // Add the new transcript
-            let transcriptId = coordinator.addTranscript(
-                for: recordingId,
-                segments: replacement.segments,
-                speakerMappings: replacement.speakerMappings,
-                engine: replacement.engine,
-                processingTime: 0.0, // We don't track this in reruns
-                confidence: 1.0
-            )
-
-            if transcriptId != nil {
-                AppLog.shared.transcription("Transcript replaced in Core Data with ID: \(transcriptId!)")
-                speakerLabelWarningMessage = replacement.speakerLabelWarning?.userVisibleMessage
-                transcriptCleanupWarningMessage = replacement.transcriptCleanupWarning?.userVisibleMessage
-
-                // Immediately refresh the UI with the updated transcript data.
-                // The user confirmed this rerun, so it replaces live edits.
-                refreshTranscriptFromCoreData(
-                    replacingUnsavedEdits: true,
-                    preferredRepresentation: replacement.transcriptCleanupWarning == nil
-                        && replacement.segments.contains(where: { $0.cleanup != nil })
-                        ? .cleaned
-                        : .original
-                )
-
-                // Post notification to refresh the main transcripts view
-                NotificationCenter.default.post(name: NSNotification.Name("TranscriptionCompleted"), object: nil)
-            } else {
-                AppLog.shared.transcription("Failed to replace transcript in Core Data", level: .error)
-            }
-        } else {
-            AppLog.shared.transcription("Could not find recording entry in Core Data for transcript save", level: .error)
+        guard let recordingEntry = try coordinator.coreDataManager.fetchRecording(url: recordingURL),
+              let recordingId = recordingEntry.id else {
+            throw BackgroundProcessingError.processingFailed("Could not find recording entry in Core Data for transcript save")
         }
+
+        // For rerun transcriptions, the workflow updates the existing
+        // transcript identity and throws if the replacement cannot be saved.
+        AppLog.shared.transcription("Replacing transcript for recording ID: \(recordingId)", level: .debug)
+        guard let transcriptId = try coordinator.addTranscript(
+            for: recordingId,
+            segments: replacement.segments,
+            speakerMappings: replacement.speakerMappings,
+            engine: replacement.engine,
+            processingTime: 0.0,
+            confidence: 1.0
+        ) else {
+            throw BackgroundProcessingError.processingFailed("The rerun produced no persistable transcript")
+        }
+
+        AppLog.shared.transcription("Transcript replaced in Core Data with ID: \(transcriptId)")
+        speakerLabelWarningMessage = replacement.speakerLabelWarning?.userVisibleMessage
+        transcriptCleanupWarningMessage = replacement.transcriptCleanupWarning?.userVisibleMessage
+
+        // Immediately refresh the UI with the updated transcript data only
+        // after the replacement save has succeeded.
+        refreshTranscriptFromCoreData(replacingUnsavedEdits: true)
+
+        NotificationCenter.default.post(name: NSNotification.Name("TranscriptionCompleted"), object: nil)
     }
 
-    private func refreshTranscriptFromCoreData(
-        replacingUnsavedEdits: Bool = false,
-        preferredRepresentation: TranscriptRepresentation? = nil
-    ) {
+    private func refreshTranscriptFromCoreData(replacingUnsavedEdits: Bool = false) {
         guard let recordingURL = appCoordinator.getAbsoluteURL(for: recording) else {
             return
         }
@@ -2795,16 +3361,16 @@ struct EditableTranscriptView: View {
 
             updateVisibleTranscript(
                 with: updatedTranscript,
-                replacingUnsavedEdits: replacingUnsavedEdits,
-                preferredRepresentation: preferredRepresentation
+                replacingUnsavedEdits: replacingUnsavedEdits
             )
         }
     }
 
+    /// Shows the version saved with `updatedTranscript`, so the picker always
+    /// opens on the text summaries will read.
     private func updateVisibleTranscript(
         with updatedTranscript: TranscriptData,
-        replacingUnsavedEdits: Bool = false,
-        preferredRepresentation: TranscriptRepresentation? = nil
+        replacingUnsavedEdits: Bool = false
     ) {
         // Only update if we have segments with actual content.
         let hasValidContent = updatedTranscript.segments.contains {
@@ -2814,7 +3380,8 @@ struct EditableTranscriptView: View {
 
         let incomingSnapshot = TranscriptEditorSnapshot(
             segments: updatedTranscript.segments,
-            speakerMappings: updatedTranscript.speakerMappings
+            speakerMappings: updatedTranscript.speakerMappings,
+            representation: updatedTranscript.selectedRepresentation
         )
 
         // Re-baselining the snapshot below also clears the dirty flag, so an
@@ -2834,11 +3401,9 @@ struct EditableTranscriptView: View {
         // Already showing exactly what the store holds — no rebuild needed, but
         // re-anchor the baseline so the editor cannot read as dirty against a
         // stale snapshot.
-        guard incomingSnapshot != currentTranscriptSnapshot else {
+        guard !incomingSnapshot.hasSameContent(as: currentTranscriptSnapshot) else {
+            transcriptRepresentation = updatedTranscript.selectedRepresentation
             savedTranscriptSnapshot = incomingSnapshot
-            if let preferredRepresentation {
-                transcriptRepresentation = preferredRepresentation
-            }
             return
         }
 
@@ -2848,7 +3413,7 @@ struct EditableTranscriptView: View {
         isReloadingTranscript = true
         editedSegments = []
         speakerMappings = updatedTranscript.speakerMappings
-        transcriptRepresentation = preferredRepresentation ?? .original
+        transcriptRepresentation = updatedTranscript.selectedRepresentation
 
         // Small delay to ensure the List/Form rebuilds its segment bindings.
         // The saved baseline moves with the restored segments so the editor is
@@ -2886,7 +3451,7 @@ struct TranscriptSegmentView: View {
     }
 
     private static let speakerColors: [Color] = [
-        .blue, .purple, .orange, .teal, .pink, .indigo, .mint, .cyan, .brown, .green
+        .bisonActionForeground, .purple, .orange, .teal, .pink, .indigo, .mint, .cyan, .brown, .green
     ]
 
     private var speakerColor: Color {
@@ -3008,7 +3573,7 @@ struct SpeakerEditingView: View {
     @State private var editingNames: [String: String] = [:]
 
     private static let speakerColors: [Color] = [
-        .blue, .purple, .orange, .teal, .pink, .indigo, .mint, .cyan, .brown, .green
+        .bisonActionForeground, .purple, .orange, .teal, .pink, .indigo, .mint, .cyan, .brown, .green
     ]
 
     init(speakerIds: [String], speakerMappings: Binding<[String: String]>) {
@@ -3033,10 +3598,10 @@ struct SpeakerEditingView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
-                        Button("Cancel") { dismiss() }
+                        SheetCancelButton { dismiss() }
                     }
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Apply") { applyNames() }
+                        SheetConfirmButton(title: "Apply") { applyNames() }
                             .fontWeight(.semibold)
                     }
                 }
@@ -3070,6 +3635,7 @@ struct SpeakerEditingView: View {
                         applyNames()
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.bisonPrimaryAction)
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("speakerEditorApplyButton")
                 }
@@ -3299,7 +3865,7 @@ struct TranscriptDetailView: View {
                 }
                 #else
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") { dismiss() }
+                    SheetDoneButton { dismiss() }
                 }
                 #endif
             }

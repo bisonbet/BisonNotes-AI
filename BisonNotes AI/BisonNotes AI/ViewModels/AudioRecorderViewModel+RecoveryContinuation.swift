@@ -56,6 +56,10 @@ extension AudioRecorderViewModel {
 			AppLog.shared.audioSession(
 				"Recovery \(request.id.uuidString) started one continuation segment"
 			)
+			// The app may have come to the foreground while this recovery was
+			// activating the mixable session; its foreground handler saw no live
+			// recorder then, so this is the only place left to restore exclusivity.
+			await restoreExclusiveRecordingSessionIfForegrounded()
 			return .recovered
 		} catch is CancellationError {
 			stopAndReleaseRecoveryRecorder(continuationRecorder, at: newSegmentURL)
@@ -67,6 +71,37 @@ extension AudioRecorderViewModel {
 				reason: "Continuation recorder failed to start: \(error.localizedDescription)",
 				notify: true
 			)
+		}
+	}
+
+	/// Put a recording that recovery resumed in the background back on the
+	/// exclusive session once the app is in the foreground.
+	///
+	/// Background recovery has to mix with others (iOS refuses a non-mixable
+	/// activation there), but in the foreground the recording should interrupt
+	/// other audio again, as a normal recording does. If the recorder does not
+	/// survive the category change, the coordinated recovery takes over — in the
+	/// foreground it activates the exclusive session directly.
+	@MainActor
+	func restoreExclusiveRecordingSessionIfForegrounded() async {
+		guard !appIsBackgrounding,
+			  enhancedAudioSessionManager.isUsingMixableRecoveryRecording,
+			  isRecording,
+			  let recorder = audioRecorder,
+			  recorder.isRecording else {
+			return
+		}
+		guard await enhancedAudioSessionManager.restoreExclusiveRecordingAfterBackgroundRecovery() else {
+			return
+		}
+		if !recorder.isRecording {
+			AppLog.shared.audioSession(
+				"Recorder stopped while restoring the exclusive session; requesting recovery",
+				level: .error
+			)
+			Task { @MainActor [weak self] in
+				await self?.attemptResumeAfterUnexpectedStop()
+			}
 		}
 	}
 
@@ -232,11 +267,21 @@ extension AudioRecorderViewModel {
 		persistedURL: URL?
 	) -> Bool {
 		let key = mainURL?.lastPathComponent ?? segments.first?.lastPathComponent
-		if let persistedURL,
-		   let appCoordinator,
-		   appCoordinator.getRecording(url: persistedURL) != nil {
-			clearDeferredRecoverySnapshot(forKey: key)
-			return false
+		if let persistedURL, let appCoordinator {
+			do {
+				if try appCoordinator.coreDataManager.fetchRecording(url: persistedURL) != nil {
+					clearDeferredRecoverySnapshot(forKey: key)
+					return false
+				}
+			} catch {
+				// A failed lookup is not evidence that the recovery row is absent.
+				// Keep the parked trail and let a later pass retry the save.
+				AppLog.shared.audioSession(
+					"Could not verify terminated recovery persistence; retaining the recovery trail: \(error.localizedDescription)",
+					level: .error
+				)
+				return true
+			}
 		}
 
 		let survivors = segments.filter { FileManager.default.fileExists(atPath: $0.path) }
@@ -584,9 +629,20 @@ extension AudioRecorderViewModel {
 		for parked: ParkedRecovery,
 		persistedURL: URL
 	) {
-		if let appCoordinator, appCoordinator.getRecording(url: persistedURL) != nil {
-			clearDeferredRecoverySnapshot(forKey: parked.key)
-			return
+		if let appCoordinator {
+			do {
+				if try appCoordinator.coreDataManager.fetchRecording(url: persistedURL) != nil {
+					clearDeferredRecoverySnapshot(forKey: parked.key)
+					return
+				}
+			} catch {
+				// Do not clear a recovery trail merely because the lookup failed.
+				AppLog.shared.audioSession(
+					"Could not verify reclaimed recovery persistence; retaining the recovery trail: \(error.localizedDescription)",
+					level: .error
+				)
+				return
+			}
 		}
 
 		let survivors = parked.segments.filter { FileManager.default.fileExists(atPath: $0.path) }

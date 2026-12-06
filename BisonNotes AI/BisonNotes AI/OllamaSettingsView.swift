@@ -49,12 +49,12 @@ struct OllamaSettingsView: View {
             .nativeMacSettingsFormStyle()
             .scrollContentBackground(.hidden)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("Ollama Settings")
+            .settingsPaneNavigationTitle("Ollama Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
 #if !os(macOS)
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") {
+                    SheetDoneButton {
                         // Force refresh engine availability when settings are dismissed
                         UserDefaults.standard.synchronize()
                         onConfigurationChanged?()
@@ -199,7 +199,7 @@ struct OllamaSettingsView: View {
             }
         }
         .disabled(isTestingConnection || serverURL.isEmpty)
-        .foregroundColor(.blue)
+        .foregroundColor(.bisonActionForeground)
     }
 
     @ViewBuilder

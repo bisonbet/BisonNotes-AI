@@ -19,6 +19,7 @@ class DeletionData: ObservableObject {
 struct RecordingsListView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.nativeMacPresentationContext) private var presentationContext
     @EnvironmentObject var recorderVM: AudioRecorderViewModel
     @EnvironmentObject var appCoordinator: AppDataCoordinator
@@ -31,6 +32,10 @@ struct RecordingsListView: View {
     @State private var showingEnhancedDeleteDialog = false
     @State private var recordingPendingDirectDeletion: AudioRecordingFile?
     @State private var selectedRecordingForPlayer: AudioRecordingFile?
+    /// Bumped on every open so the split view brings the player forward even
+    /// when the selection did not change.
+    @State private var playerRevealToken = 0
+    @State private var recordingToTrim: AudioRecordingFile?
     enum SelectionAction {
         case combine
         case archive
@@ -63,6 +68,7 @@ struct RecordingsListView: View {
     @State private var showingArchiveExportPicker = false
     @State private var showingArchiveOlderThan = false
     @State private var archiveOlderThanDays = 30
+    @State private var archiveOlderThanMatchCount: Int?
     @State private var removeLocalAfterArchive = false
     @State private var recordingsToArchive: [RecordingEntry] = []
     @State private var archiveExportURLs: [URL] = []
@@ -70,7 +76,9 @@ struct RecordingsListView: View {
     @State private var audioExportURLs: [URL] = []
     @State private var audioExportSkippedCount = 0
     @State private var archiveInfoRecording: AudioRecordingFile?
+    @State private var archiveLocationsByRecordingID: [UUID: RecordingArchiveLocationInfo] = [:]
     @State private var archiveRestoreError: String?
+    @State private var loadError: String?
     @State private var restoringArchiveRecordingId: UUID?
     @State private var showDateFilter = false
     @State private var dateFilterStart: Date = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
@@ -80,7 +88,6 @@ struct RecordingsListView: View {
     // Transcript-from-recording flow
     @ObservedObject private var transcriptionStarter = TranscriptionStarter.shared
     @ObservedObject private var backgroundProcessingManager = BackgroundProcessingManager.shared
-    @State private var showingAudioCleanupPrompt = false
     @State private var recordingPendingTranscription: RecordingEntry?
     @State private var selectedRecordingForTranscript: RecordingEntry?
     @State private var transcriptStateRefresh = false
@@ -92,215 +99,266 @@ struct RecordingsListView: View {
         return false
     }
 
-    var body: some View {
+
+    // MARK: - Navigation
+
+    /// iOS and iPadOS show the library with the selected recording's player
+    /// beside it at regular width (iPhone Duo's inner display, iPad) and push
+    /// the player at compact width. macOS opens the player in its own window.
+    @ViewBuilder
+    private var navigationRoot: some View {
+        #if os(macOS)
         NavigationStack {
-            VStack(spacing: 0) {
-                headerView
+            libraryContent
+        }
+        #else
+        ListDetailSplitView(
+            selectionID: selectedRecordingForPlayer?.url.absoluteString,
+            revealToken: playerRevealToken,
+            dismissalStorageKey: "library.detailDismissed"
+        ) {
+            libraryContent
+        } detail: {
+            playerDetailColumn
+        }
+        #endif
+    }
 
-                if isSelectionMode {
-                    selectionBanner
-                }
+    #if !os(macOS)
+    @ViewBuilder
+    private var playerDetailColumn: some View {
+        if let recording = selectedRecordingForPlayer {
+            AudioPlayerView(recording: recording, onClose: { selectedRecordingForPlayer = nil })
+                .environmentObject(recorderVM)
+                .environmentObject(appCoordinator)
+                // A fresh player per recording; the outgoing one stops its
+                // playback when it disappears.
+                .id(recording.id)
+        } else {
+            ContentUnavailableView(
+                "Select a Recording",
+                systemImage: "waveform",
+                description: Text("Choose a recording from the list to play it here.")
+            )
+        }
+    }
+    #endif
 
-                recordingsContent
-            }
-            .background(Color(.systemGroupedBackground))
-            .searchable(text: $searchText, prompt: "Search recordings...")
-            .sheet(isPresented: $showDateFilter) {
-                dateFilterSheet
-                    .nativeMacModalSizing(width: 520, height: 440)
-                    .nativeMacPresentationContext(.modalSheet)
-            }
-            .sheet(isPresented: $showingEnhancedDeleteDialog) {
-                if let recording = deletionData.recordingToDelete, let relationships = deletionData.fileRelationships {
-                    EnhancedDeleteDialog(
-                        recording: recording,
-                        relationships: relationships,
-                        preserveSummary: $preserveSummaryOnDelete,
-                        onConfirm: {
-                            Task {
-                                await deleteRecordingWithRelationships(recording, preserveSummary: preserveSummaryOnDelete)
-                            }
-                            showingEnhancedDeleteDialog = false
-                        },
-                        onCancel: {
-                            showingEnhancedDeleteDialog = false
-                        }
-                    )
-                    .nativeMacModalSizing(width: 680, height: 620)
-                } else {
-                    // Loading or error state
-                    VStack(spacing: 20) {
-                        if deletionData.recordingToDelete != nil {
-                            // Loading state
-                            VStack(spacing: 16) {
-                                ProgressView()
-                                    .scaleEffect(1.2)
-                                Text("Preparing deletion options...")
-                                    .font(.body)
-                                    .foregroundColor(.secondary)
-                            }
-                        } else {
-                            // Error state
-                            VStack(spacing: 16) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.system(size: 40))
-                                    .foregroundColor(.orange)
-                                Text("Unable to prepare deletion")
-                                    .font(.title2)
-                                    .fontWeight(.medium)
-                                Text("Please try again")
-                                    .font(.body)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
+    private var libraryContent: some View {
 
-                        Button("Cancel") {
-                            showingEnhancedDeleteDialog = false
-                            deletionData.recordingToDelete = nil
-                            deletionData.fileRelationships = nil
-                        }
-                        .padding()
-                    }
-                    .padding()
-                    .nativeMacModalSizing(width: 680, height: 620)
-                }
-            }
-            .confirmationDialog(
-                "Delete Recording?",
-                isPresented: Binding(
-                    get: { recordingPendingDirectDeletion != nil },
-                    set: { if !$0 { recordingPendingDirectDeletion = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                Button("Delete Recording", role: .destructive) {
-                    guard let recording = recordingPendingDirectDeletion else { return }
-                    recordingPendingDirectDeletion = nil
-                    performDirectDeletion(recording)
-                }
-                Button("Cancel", role: .cancel) { recordingPendingDirectDeletion = nil }
-            } message: {
-                if let recording = recordingPendingDirectDeletion {
-                    Text(
-                        "Delete \(recording.name)? This removes the recording and its stored "
-                            + "transcript and summary where applicable."
-                    )
-                }
-            }
-            .sheet(item: $selectedLocationData) { locationData in
-                LocationDetailView(locationData: locationData)
-                    .nativeMacModalSizing(width: 680, height: 620)
-                    .nativeMacPresentationContext(.modalSheet)
-            }
-            .sheet(isPresented: $showingCombineView) {
-                if let recordings = recordingsToCombine {
-                    let combiner = RecordingCombiner.shared
-                    let recommended = combiner.determineFirstRecording(
-                        firstURL: recordings.first.url,
-                        secondURL: recordings.second.url
-                    ).first
-                    let recommendedRecording = recommended == recordings.first.url ? recordings.first : recordings.second
+        VStack(spacing: 0) {
+            headerView
 
-                    CombineRecordingsView(
-                        firstRecording: recordings.first,
-                        secondRecording: recordings.second,
-                        recommendedFirst: recommendedRecording
-                    )
-                    .environmentObject(appCoordinator)
-                    .nativeMacModalSizing(width: 760, height: 680)
-                    .nativeMacPresentationContext(.modalSheet)
-                }
+            if isSelectionMode {
+                selectionBanner
             }
-            .sheet(isPresented: $showingArchiveConfirmation) {
-                ArchiveConfirmationView(
-                    recordingCount: recordingsToArchive.count,
-                    totalSize: RecordingArchiveService.shared.totalFileSize(for: recordingsToArchive),
-                    recordingNames: recordingsToArchive.compactMap { $0.recordingName },
-                    removeLocal: $removeLocalAfterArchive,
+
+            recordingsContent
+        }
+        .background(Color(.systemGroupedBackground))
+        .tint(.bisonActionForeground)
+        #if os(iOS)
+        // Keep the compact system search at ordinary sizes. With Larger Text,
+        // put it in the navigation area so it cannot cover enlarged metadata.
+        .searchable(
+            text: $searchText,
+            placement: dynamicTypeSize.isAccessibilitySize ? .navigationBarDrawer(displayMode: .always) : .automatic,
+            prompt: "Search recordings..."
+        )
+        // Inside the NavigationStack, so its bar (vertical on iPhone Duo)
+        // shows these items. The macOS window toolbar below sits outside.
+        .toolbar { iOSLibraryToolbar }
+        #else
+        .searchable(text: $searchText, prompt: "Search recordings...")
+        #endif
+        .sheet(isPresented: $showDateFilter) {
+            dateFilterSheet
+                .nativeMacModalSizing(width: 520, height: 440)
+                .nativeMacPresentationContext(.modalSheet)
+        }
+        .sheet(isPresented: $showingEnhancedDeleteDialog) {
+            if let recording = deletionData.recordingToDelete, let relationships = deletionData.fileRelationships {
+                EnhancedDeleteDialog(
+                    recording: recording,
+                    relationships: relationships,
+                    preserveSummary: $preserveSummaryOnDelete,
                     onConfirm: {
-                        showingArchiveConfirmation = false
-                        archiveExportURLs = RecordingArchiveService.shared.prepareArchiveExportURLs(for: recordingsToArchive)
-                        if !archiveExportURLs.isEmpty {
-                            showingArchiveExportPicker = true
-                        } else {
-                            RecordingArchiveService.shared.cleanupArchiveStaging()
+                        Task {
+                            await deleteRecordingWithRelationships(recording, preserveSummary: preserveSummaryOnDelete)
                         }
+                        showingEnhancedDeleteDialog = false
                     },
                     onCancel: {
-                        showingArchiveConfirmation = false
-                        recordingsToArchive = []
+                        showingEnhancedDeleteDialog = false
                     }
                 )
-                .presentationDetents([.medium, .large])
+                .nativeMacModalSizing(width: 680, height: 620)
+            } else {
+                // Loading or error state
+                VStack(spacing: 20) {
+                    if deletionData.recordingToDelete != nil {
+                        // Loading state
+                        VStack(spacing: 16) {
+                            ProgressView()
+                                .scaleEffect(1.2)
+                            Text("Preparing deletion options...")
+                                .font(.body)
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        // Error state
+                        VStack(spacing: 16) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 40))
+                                .foregroundColor(.orange)
+                            Text("Unable to prepare deletion")
+                                .font(.title2)
+                                .fontWeight(.medium)
+                            Text("Please try again")
+                                .font(.body)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Button("Cancel") {
+                        showingEnhancedDeleteDialog = false
+                        deletionData.recordingToDelete = nil
+                        deletionData.fileRelationships = nil
+                    }
+                    .padding()
+                }
+                .padding()
                 .nativeMacModalSizing(width: 680, height: 620)
             }
-            .background {
-                exportMoverPresenters
+        }
+        .confirmationDialog(
+            "Delete Recording?",
+            isPresented: Binding(
+                get: { recordingPendingDirectDeletion != nil },
+                set: { if !$0 { recordingPendingDirectDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Recording", role: .destructive) {
+                guard let recording = recordingPendingDirectDeletion else { return }
+                recordingPendingDirectDeletion = nil
+                performDirectDeletion(recording)
             }
-            .sheet(isPresented: $showingArchiveOlderThan) {
-                archiveOlderThanSheet
-                    .nativeMacModalSizing(width: 520, height: 440)
-            }
-            .alert("Audio Archived", isPresented: Binding(
-                get: { archiveInfoRecording != nil },
-                set: { if !$0 { archiveInfoRecording = nil } }
-            )) {
-                Button("OK", role: .cancel) { archiveInfoRecording = nil }
-            } message: {
-                if let rec = archiveInfoRecording {
-                    let note = rec.archiveNote ?? "Exported to iCloud Drive"
-                    let dateStr = rec.archivedAtString ?? ""
-                    let location = RecordingArchiveService.shared.primaryArchiveLocation(for: rec.recordingId)
-                    let locationText = location.map { "\nSaved location: \($0.providerDisplayName) / \($0.displayName)" } ?? ""
-                    Text("\(note)\(dateStr.isEmpty ? "" : " on \(dateStr)")\(locationText)\n\nThe audio file is no longer stored locally. Use the download button to restore it, or use \"Import Audio Files\" if the file was moved.")
-                }
-            }
-            .alert("Audio File Error", isPresented: Binding(
-                get: { archiveRestoreError != nil },
-                set: { if !$0 { archiveRestoreError = nil } }
-            )) {
-                Button("OK", role: .cancel) { archiveRestoreError = nil }
-            } message: {
-                Text(archiveRestoreError ?? "Unknown error")
-            }
-            .sheet(item: $selectedRecordingForTranscript) { entry in
-                if let recordingId = entry.id,
-                   let transcript = appCoordinator.getTranscriptData(for: recordingId) {
-                    EditableTranscriptView(recording: entry, transcript: transcript, transcriptManager: TranscriptManager.shared)
-                        .environmentObject(appCoordinator)
-                        .nativeMacModalSizing(width: 820, height: 720)
-                        .nativeMacPresentationContext(.modalSheet)
-                } else {
-                    TranscriptDetailView(recording: entry, transcriptText: "")
-                        .environmentObject(appCoordinator)
-                        .nativeMacModalSizing(width: 820, height: 720)
-                        .nativeMacPresentationContext(.modalSheet)
-                }
-            }
-            .confirmationDialog(
-                "Clean Audio Before Transcribing?",
-                isPresented: $showingAudioCleanupPrompt,
-                titleVisibility: .visible
-            ) {
-                Button("Clean & Transcribe") {
-                    if let recording = recordingPendingTranscription {
-                        recordingPendingTranscription = nil
-                        transcriptionStarter.startTranscription(for: recording, cleanFirst: true, appCoordinator: appCoordinator)
-                    }
-                }
-                Button("Transcribe As-Is") {
-                    if let recording = recordingPendingTranscription {
-                        recordingPendingTranscription = nil
-                        transcriptionStarter.startTranscription(for: recording, cleanFirst: false, appCoordinator: appCoordinator)
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    recordingPendingTranscription = nil
-                }
-            } message: {
-                Text("Cleaning reduces static and normalizes volume, which can improve transcription accuracy. The original audio file is not changed.")
+            Button("Cancel", role: .cancel) { recordingPendingDirectDeletion = nil }
+        } message: {
+            if let recording = recordingPendingDirectDeletion {
+                Text(
+                    "Delete \(recording.name)? This removes the recording and its stored "
+                        + "transcript and summary where applicable."
+                )
             }
         }
+        .sheet(item: $selectedLocationData) { locationData in
+            LocationDetailView(locationData: locationData)
+                .nativeMacModalSizing(width: 680, height: 620)
+                .nativeMacPresentationContext(.modalSheet)
+        }
+        .sheet(isPresented: $showingCombineView) {
+            if let recordings = recordingsToCombine {
+                let combiner = RecordingCombiner.shared
+                let recommended = combiner.determineFirstRecording(
+                    firstURL: recordings.first.url,
+                    secondURL: recordings.second.url
+                ).first
+                let recommendedRecording = recommended == recordings.first.url ? recordings.first : recordings.second
+
+                CombineRecordingsView(
+                    firstRecording: recordings.first,
+                    secondRecording: recordings.second,
+                    recommendedFirst: recommendedRecording
+                )
+                .environmentObject(appCoordinator)
+                .nativeMacModalSizing(width: 760, height: 680)
+                .nativeMacPresentationContext(.modalSheet)
+            }
+        }
+        .sheet(isPresented: $showingArchiveConfirmation) {
+            ArchiveConfirmationView(
+                recordingCount: recordingsToArchive.count,
+                totalSize: RecordingArchiveService.shared.totalFileSize(for: recordingsToArchive),
+                recordingNames: recordingsToArchive.compactMap { $0.recordingName },
+                removeLocal: $removeLocalAfterArchive,
+                onConfirm: {
+                    showingArchiveConfirmation = false
+                    archiveExportURLs = RecordingArchiveService.shared.prepareArchiveExportURLs(for: recordingsToArchive)
+                    if !archiveExportURLs.isEmpty {
+                        showingArchiveExportPicker = true
+                    } else {
+                        RecordingArchiveService.shared.cleanupArchiveStaging()
+                    }
+                },
+                onCancel: {
+                    showingArchiveConfirmation = false
+                    recordingsToArchive = []
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .nativeMacModalSizing(width: 680, height: 620)
+        }
+        .background {
+            exportMoverPresenters
+        }
+        .sheet(isPresented: $showingArchiveOlderThan) {
+            archiveOlderThanSheet
+                .nativeMacModalSizing(width: 520, height: 440)
+        }
+        .alert("Audio Archived", isPresented: Binding(
+            get: { archiveInfoRecording != nil },
+            set: { if !$0 { archiveInfoRecording = nil } }
+        )) {
+            Button("OK", role: .cancel) { archiveInfoRecording = nil }
+        } message: {
+            if let rec = archiveInfoRecording {
+                let note = rec.archiveNote ?? "Exported to iCloud Drive"
+                let dateStr = rec.archivedAtString ?? ""
+                let location = rec.recordingId.flatMap { archiveLocationsByRecordingID[$0] }
+                let locationText = location.map { "\nSaved location: \($0.providerDisplayName) / \($0.displayName)" } ?? ""
+                Text("\(note)\(dateStr.isEmpty ? "" : " on \(dateStr)")\(locationText)\n\nThe audio file is no longer stored locally. Use the download button to restore it, or use \"Import Audio Files\" if the file was moved.")
+            }
+        }
+        .alert("Audio File Error", isPresented: Binding(
+            get: { archiveRestoreError != nil },
+            set: { if !$0 { archiveRestoreError = nil } }
+        )) {
+            Button("OK", role: .cancel) { archiveRestoreError = nil }
+        } message: {
+            Text(archiveRestoreError ?? "Unknown error")
+        }
+        .alert("Unable to Load Recordings", isPresented: Binding(
+            get: { loadError != nil },
+            set: { if !$0 { loadError = nil } }
+        )) {
+            Button("OK", role: .cancel) { loadError = nil }
+        } message: {
+            Text(loadError ?? "The recordings could not be loaded.")
+        }
+        .sheet(item: $selectedRecordingForTranscript) { entry in
+            if let recordingId = entry.id,
+               let transcript = appCoordinator.getTranscriptData(for: recordingId) {
+                EditableTranscriptView(recording: entry, transcript: transcript, transcriptManager: TranscriptManager.shared)
+                    .environmentObject(appCoordinator)
+                    .nativeMacModalSizing(width: 820, height: 720)
+                    .nativeMacPresentationContext(.modalSheet)
+            } else {
+                TranscriptDetailView(recording: entry, transcriptText: "")
+                    .environmentObject(appCoordinator)
+                    .nativeMacModalSizing(width: 820, height: 720)
+                    .nativeMacPresentationContext(.modalSheet)
+            }
+        }
+        .sheet(item: $recordingPendingTranscription) { recording in
+            AudioTranscriptionOptionsSheet(recording: recording)
+                .environmentObject(appCoordinator)
+        }
+    }
+
+    var body: some View {
+        navigationRoot
         .toolbar {
             #if os(macOS)
             if isNativeMacModelessWindow {
@@ -314,12 +372,11 @@ struct RecordingsListView: View {
             }
             #endif
         }
-        .sheet(item: $selectedRecordingForPlayer) { recording in
-            AudioPlayerView(recording: recording)
+        .sheet(item: $recordingToTrim) { recording in
+            TrimRecordingView(recording: recording)
                 .environmentObject(recorderVM)
                 .environmentObject(appCoordinator)
-                .nativeMacModalSizing(width: 720, height: 680)
-                .nativeMacPresentationContext(.modalSheet)
+                .nativeMacModalSizing(width: 720, height: 760)
         }
         .onAppear {
             refreshFileRelationships()
@@ -371,6 +428,9 @@ struct RecordingsListView: View {
 
             Spacer()
 
+            // On iOS these actions live in the system toolbar so iPhone Duo can
+            // move them into its vertical bar; see iOSLibraryToolbar.
+            #if os(macOS)
             if !isNativeMacModelessWindow {
                 if isSelectionMode {
                     selectionHeaderActions
@@ -378,6 +438,7 @@ struct RecordingsListView: View {
                     standardHeaderActions
                 }
             }
+            #endif
         }
         .padding(.horizontal, 20)
         .padding(.top, 18)
@@ -401,6 +462,7 @@ struct RecordingsListView: View {
                     Label("Combine", systemImage: "link")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.bisonPrimaryAction)
                 .controlSize(.small)
             }
 
@@ -409,6 +471,7 @@ struct RecordingsListView: View {
                     Label("Archive", systemImage: "archivebox")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.bisonPrimaryAction)
                 .controlSize(.small)
             }
 
@@ -417,6 +480,7 @@ struct RecordingsListView: View {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.bisonPrimaryAction)
                 .controlSize(.small)
             }
 
@@ -430,6 +494,108 @@ struct RecordingsListView: View {
         }
     }
 
+    @ViewBuilder
+    private var recordingActionMenuItems: some View {
+        if recordings.count >= 2 {
+            Button(action: { beginSelection(.combine) }) {
+                Label("Combine", systemImage: "link")
+            }
+        }
+
+        Button(action: { beginSelection(.archive) }) {
+            Label("Archive", systemImage: "archivebox")
+        }
+
+        Button(action: { beginSelection(.export) }) {
+            Label("Export", systemImage: "square.and.arrow.up")
+        }
+
+        Button(action: {
+            showingArchiveOlderThan = true
+        }) {
+            Label("Archive by Date", systemImage: "calendar.badge.clock")
+        }
+    }
+
+    private func beginSelection(_ action: SelectionAction) {
+        selectionAction = action
+        isSelectionMode = true
+        selectedRecordings.removeAll()
+        showSelectionWarning = false
+    }
+
+    private func endSelection() {
+        isSelectionMode = false
+        selectedRecordings.removeAll()
+        showSelectionWarning = false
+    }
+
+    #if os(iOS)
+    /// Close sits at the top of the bar, Filter is the main action, and the
+    /// recording actions go to the system overflow menu on iOS 27 so the outer
+    /// display of iPhone Duo has one place to find everything. In selection
+    /// mode, Cancel and the chosen action take over the bar.
+    @ToolbarContentBuilder
+    private var iOSLibraryToolbar: some ToolbarContent {
+        if isSelectionMode {
+            ToolbarItem(placement: .cancellationAction) {
+                SheetCancelButton(action: endSelection)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                selectionConfirmButton
+            }
+        } else {
+            ToolbarItem(placement: .cancellationAction) {
+                SheetDoneButton { dismiss() }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: { showDateFilter = true }) {
+                    Label(
+                        "Filter Recordings",
+                        systemImage: isDateFilterActive
+                            ? "line.3.horizontal.decrease.circle.fill"
+                            : "line.3.horizontal.decrease.circle"
+                    )
+                }
+            }
+            if #available(iOS 27.0, *) {
+                ToolbarOverflowMenu {
+                    recordingActionMenuItems
+                }
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        recordingActionMenuItems
+                    } label: {
+                        Label("Recording Actions", systemImage: "ellipsis.circle")
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var selectionConfirmButton: some View {
+        switch selectionAction {
+        case .combine:
+            Button(action: handleCombineSelected) {
+                Label("Combine", systemImage: "link")
+            }
+            .disabled(selectedRecordings.count < 2)
+        case .archive:
+            Button(action: prepareArchiveFromSelection) {
+                Label("Archive", systemImage: "archivebox")
+            }
+            .disabled(selectedRecordings.isEmpty)
+        case .export:
+            Button(action: prepareExportFromSelection) {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .disabled(selectedRecordings.isEmpty)
+        }
+    }
+    #endif
+
     private var standardHeaderActions: some View {
         HStack(spacing: 10) {
             Button(action: { showDateFilter = true }) {
@@ -442,40 +608,7 @@ struct RecordingsListView: View {
             .help("Filter Recordings")
 
             Menu {
-                if recordings.count >= 2 {
-                    Button(action: {
-                        selectionAction = .combine
-                        isSelectionMode = true
-                        selectedRecordings.removeAll()
-                        showSelectionWarning = false
-                    }) {
-                        Label("Combine Recordings", systemImage: "link")
-                    }
-                }
-
-                Button(action: {
-                    selectionAction = .archive
-                    isSelectionMode = true
-                    selectedRecordings.removeAll()
-                    showSelectionWarning = false
-                }) {
-                    Label("Archive Selected", systemImage: "archivebox")
-                }
-
-                Button(action: {
-                    selectionAction = .export
-                    isSelectionMode = true
-                    selectedRecordings.removeAll()
-                    showSelectionWarning = false
-                }) {
-                    Label("Export Selected", systemImage: "square.and.arrow.up")
-                }
-
-                Button(action: {
-                    showingArchiveOlderThan = true
-                }) {
-                    Label("Archive Older Than...", systemImage: "calendar.badge.clock")
-                }
+                recordingActionMenuItems
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.headline)
@@ -587,7 +720,7 @@ struct RecordingsListView: View {
     private var activeDateFilterBanner: some View {
         HStack {
             Image(systemName: "calendar")
-                .foregroundColor(.blue)
+                .foregroundColor(.bisonActionForeground)
             Text("\(dateFilterStart, format: .dateTime.month().day()) - \(dateFilterEnd, format: .dateTime.month().day())")
                 .font(.subheadline)
                 .fontWeight(.medium)
@@ -637,12 +770,12 @@ struct RecordingsListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         showDateFilter = false
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Apply") {
+                    SheetConfirmButton(title: "Apply") {
                         isDateFilterActive = true
                         showDateFilter = false
                     }
@@ -677,7 +810,12 @@ struct RecordingsListView: View {
             .padding(.bottom, 24)
         }
         .background(Color(.systemGroupedBackground))
-        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)-\(searchText)")
+        // Deliberately excludes `searchText`. Identity is what SwiftUI uses to decide
+        // this is a *different* view, so having a keystroke change it tore down and
+        // rebuilt the whole list on every character — re-firing `onAppear` and the
+        // full reload behind it. Filter changes still reset the list; the `ForEach`
+        // already diffs rows by `objectID`, so search filters in place.
+        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)")
         .accessibilityIdentifier(BisonNotesAccessibilityID.recordingsList)
     }
 
@@ -706,13 +844,15 @@ struct RecordingsListView: View {
                                 .font(.headline)
                                 .foregroundColor(.primary)
                                 .multilineTextAlignment(.leading)
-                                .lineLimit(2)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
 
                             ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) {
-                                    recordingMetaLabel(systemImage: "calendar", text: recording.dateString)
-                                    recordingMetaLabel(systemImage: "timer", text: recording.durationString)
-                                    recordingMetaLabel(systemImage: "externaldrive", text: recording.fileSizeString)
+                                if !dynamicTypeSize.isAccessibilitySize {
+                                    HStack(spacing: 8) {
+                                        recordingMetaLabel(systemImage: "calendar", text: recording.dateString)
+                                        recordingMetaLabel(systemImage: "timer", text: recording.durationString)
+                                        recordingMetaLabel(systemImage: "externaldrive", text: recording.fileSizeString)
+                                    }
                                 }
 
                                 VStack(alignment: .leading, spacing: 4) {
@@ -727,10 +867,10 @@ struct RecordingsListView: View {
                             if recording.isCloudSyncDisabled {
                                 Label("Keep on This Device", systemImage: "iphone")
                                     .font(.caption.weight(.medium))
-                                    .foregroundColor(.indigo)
+                                    .foregroundColor(.primary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background(Color.indigo.opacity(0.12), in: Capsule())
+                                    .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
                             }
 
                         }
@@ -779,6 +919,16 @@ struct RecordingsListView: View {
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .openInDetailHighlight(recording.url == selectedRecordingForPlayer?.url, cornerRadius: 16)
+        .contextMenu {
+            if recording.hasLocalAudio && !isSelectionMode {
+                Button {
+                    recordingToTrim = recording
+                } label: {
+                    Label("Trim Recording…", systemImage: "scissors")
+                }
+            }
+        }
     }
 
     private func recordingSelectionButton(for recording: AudioRecordingFile) -> some View {
@@ -807,11 +957,11 @@ struct RecordingsListView: View {
             showLocationDetails(locationData)
         }, label: {
             Label("View Location", systemImage: "location.fill")
-                .font(.caption)
-                .fontWeight(.medium)
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44, alignment: .leading)
         })
         .buttonStyle(.plain)
-        .foregroundColor(.accentColor)
+        .foregroundColor(.bisonActionForeground)
         .accessibilityLabel("View Location for \(recordingName)")
     }
 
@@ -829,15 +979,16 @@ struct RecordingsListView: View {
             openWindow(id: NativeWindowID.recording)
             #else
             selectedRecordingForPlayer = recording
+            playerRevealToken &+= 1
             #endif
         }
     }
 
     private func recordingMetaLabel(systemImage: String, text: String) -> some View {
         Label(text, systemImage: systemImage)
-            .font(.caption)
+            .font(.subheadline)
             .foregroundColor(.primary)
-            .lineLimit(1)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func recordingRowContext(
@@ -864,17 +1015,17 @@ struct RecordingsListView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "archivebox.fill")
-                        .font(.caption)
+                        .font(.subheadline)
                     Text(recording.archivedAtString.map { "Archived \($0)" } ?? "Archived")
-                        .font(.caption)
+                        .font(.subheadline)
                         .fontWeight(.medium)
                     Text(recording.hasLocalAudio ? "Local audio present" : "Audio offloaded")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
-                .foregroundColor(.orange)
+                .foregroundColor(.primary)
 
-                if let location = RecordingArchiveService.shared.primaryArchiveLocation(for: recording.recordingId) {
+                if let location = recording.recordingId.flatMap({ archiveLocationsByRecordingID[$0] }) {
                     Label("\(location.providerDisplayName) / \(location.displayName)", systemImage: "externaldrive.badge.checkmark")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -885,7 +1036,7 @@ struct RecordingsListView: View {
             FileAvailabilityIndicator(
                 status: relationships.availabilityStatus,
                 showLabel: true,
-                size: .small
+                size: .large
             )
         }
     }
@@ -896,7 +1047,7 @@ struct RecordingsListView: View {
             recordingIconButton(
                 "Export Audio",
                 systemImage: "square.and.arrow.up",
-                tint: .accentColor,
+                tint: .primary,
                 recordingName: recording.name
             ) {
                 prepareExport(for: recording)
@@ -909,15 +1060,15 @@ struct RecordingsListView: View {
             }) {
                 if restoringArchiveRecordingId != nil && restoringArchiveRecordingId == recording.recordingId {
                     ProgressView()
-                        .frame(width: 34, height: 34)
+                        .frame(minWidth: 44, minHeight: 44)
                 } else {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.headline)
-                        .frame(width: 34, height: 34)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(Color.bisonActionForeground)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LibraryIconButtonStyle())
             .disabled(restoringArchiveRecordingId != nil && restoringArchiveRecordingId == recording.recordingId)
             .accessibilityLabel("Restore Audio for \(recording.name)")
         } else if recording.isArchived && recording.hasLocalAudio {
@@ -937,7 +1088,7 @@ struct RecordingsListView: View {
             } label: {
                 playRecordingIcon
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LibraryIconButtonStyle())
             .accessibilityLabel("Play Audio for \(recording.name)")
             .accessibilityIdentifier("bisonnotes.recording.action.play-audio")
         }
@@ -959,12 +1110,8 @@ struct RecordingsListView: View {
     private var playRecordingIcon: some View {
         Image(systemName: "play.fill")
             .font(.headline)
-            .foregroundColor(.accentColor)
-            .frame(width: 44, height: 44)
-            .background(
-                Color.accentColor.opacity(0.12),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
+            .foregroundColor(.primary)
+            .frame(minWidth: 44, minHeight: 44)
     }
 
     @ViewBuilder
@@ -973,7 +1120,7 @@ struct RecordingsListView: View {
             recordingIconButton(
                 recording.isCloudSyncDisabled ? "Allow iCloud Sync" : "Keep on This Device",
                 systemImage: recording.isCloudSyncDisabled ? "iphone" : "icloud",
-                tint: recording.isCloudSyncDisabled ? .indigo : .blue,
+                tint: recording.isCloudSyncDisabled ? .bisonActionForeground : .primary,
                 recordingId: recording.recordingId,
                 recordingName: recording.name
             ) {
@@ -993,10 +1140,9 @@ struct RecordingsListView: View {
             Image(systemName: systemImage)
                 .font(.headline)
                 .foregroundColor(tint)
-                .frame(width: 44, height: 44)
-                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(minWidth: 44, minHeight: 44)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LibraryIconButtonStyle())
         .accessibilityLabel(recordingName.map { "\(label) for \($0)" } ?? label)
         .accessibilityIdentifier(identifier(forRecordingIconLabel: label, recordingId: recordingId))
     }
@@ -1004,8 +1150,8 @@ struct RecordingsListView: View {
     /// Labeled "Generate Transcript" action shown beneath each recording row.
     /// Hidden for archived recordings with no local audio. Hidden once a transcript exists —
     /// users edit the transcript from the Transcripts tab.
-    /// - In progress → orange pill with spinner + phase label.
-    /// - Otherwise → accent "Generate Transcript" pill that opens the cleanup confirmation dialog.
+    /// - In progress → neutral status surface with spinner + phase label.
+    /// - Otherwise → filled primary action that opens transcription options.
     @ViewBuilder
     private func transcriptActionButton(for recording: AudioRecordingFile) -> some View {
         if recording.hasLocalAudio,
@@ -1030,31 +1176,21 @@ struct RecordingsListView: View {
             Button(action: {
                 if !isProcessing {
                     recordingPendingTranscription = entry
-                    showingAudioCleanupPrompt = true
                 }
             }) {
                 HStack(spacing: 8) {
                     if isProcessing {
                         ProgressView()
                             .scaleEffect(0.8)
-                            .tint(.orange)
+                            .tint(.primary)
                         Text(processingLabel)
                     } else {
                         Image(systemName: "text.bubble")
                         Text("Generate Transcript")
                     }
                 }
-                .font(.subheadline)
-                .fontWeight(.medium)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(
-                    (isProcessing ? Color.orange : Color.accentColor).opacity(0.12),
-                    in: Capsule()
-                )
-                .foregroundColor(isProcessing ? .orange : .accentColor)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LibraryPrimaryActionButtonStyle())
             .disabled(isProcessing)
             .accessibilityLabel(accessibilityLabel)
             .accessibilityValue(isProcessing ? "In progress" : "Ready")
@@ -1139,11 +1275,20 @@ struct RecordingsListView: View {
     private func completeArchiveExport(exportedURLs: [URL]?) {
         showingArchiveExportPicker = false
         if let exportedURLs {
-            let archivedCount = RecordingArchiveService.shared.archiveRecordings(
-                recordingsToArchive,
-                removeLocal: removeLocalAfterArchive,
-                exportedURLs: exportedURLs
-            )
+            let archivedCount: Int
+            do {
+                archivedCount = try RecordingArchiveService.shared.archiveRecordings(
+                    recordingsToArchive,
+                    removeLocal: removeLocalAfterArchive,
+                    exportedURLs: exportedURLs
+                )
+            } catch {
+                archiveRestoreError = "The export was retained, but the archive state could not be saved: \(error.localizedDescription)"
+                recordingsToArchive = []
+                archiveExportURLs = []
+                RecordingArchiveService.shared.cleanupArchiveStaging()
+                return
+            }
             if archivedCount == 0 {
                 archiveRestoreError = "The export completed, but the selected destination was not iCloud Drive or was not trackable. The audio was left local so you can archive it again to iCloud Drive."
             }
@@ -1173,95 +1318,107 @@ struct RecordingsListView: View {
 
     private func loadRecordings() {
         // Use the app coordinator to get recordings with proper database names
-        let recordingsWithData = appCoordinator.getAllRecordingsWithData()
+        do {
+            let recordingsWithData = try appCoordinator.getAllRecordingsWithData()
+            var archiveLocations: [UUID: RecordingArchiveLocationInfo] = [:]
+            for entry in recordingsWithData {
+                guard let recordingID = entry.recording.id else { continue }
+                if let location = try RecordingArchiveService.shared.primaryArchiveLocation(for: recordingID) {
+                    archiveLocations[recordingID] = location
+                }
+            }
+            archiveLocationsByRecordingID = archiveLocations
 
-        // Deduplicate by resolved filename; prefer entries with content and non-generic titles
-        var bestByFilename: [String: (recording: RecordingEntry, transcript: TranscriptData?, summary: EnhancedSummaryData?)] = [:]
+            // Deduplicate by resolved filename; prefer entries with content and non-generic titles
+            var bestByFilename: [String: (recording: RecordingEntry, transcript: TranscriptData?, summary: EnhancedSummaryData?)] = [:]
 
-        func score(_ e: (recording: RecordingEntry, transcript: TranscriptData?, summary: EnhancedSummaryData?)) -> Int {
-            var s = 0
-            if e.summary != nil { s += 3 }
-            if e.transcript != nil { s += 2 }
-            if let name = e.recording.recordingName, !isGenericName(name) { s += 1 }
-            if e.recording.duration > 0 { s += 1 }
-            return s
+            func score(_ e: (recording: RecordingEntry, transcript: TranscriptData?, summary: EnhancedSummaryData?)) -> Int {
+                var s = 0
+                if e.summary != nil { s += 3 }
+                if e.transcript != nil { s += 2 }
+                if let name = e.recording.recordingName, !isGenericName(name) { s += 1 }
+                if e.recording.duration > 0 { s += 1 }
+                return s
+            }
+
+            for entry in recordingsWithData {
+                // Skip imported transcripts - they appear in the Transcripts tab only
+                if entry.recording.audioQuality == "imported" {
+                    continue
+                }
+
+                // For archived recordings, use stored URL even if file is missing
+                let url: URL?
+                if entry.recording.isArchived {
+                    url = appCoordinator.getAbsoluteURL(for: entry.recording)
+                        ?? appCoordinator.getStoredURL(for: entry.recording)
+                } else {
+                    url = appCoordinator.getAbsoluteURL(for: entry.recording)
+                }
+
+                guard let resolvedURL = url else { continue }
+                let key = resolvedURL.lastPathComponent
+                if let existing = bestByFilename[key] {
+                    bestByFilename[key] = score(existing) >= score(entry) ? existing : entry
+                } else {
+                    bestByFilename[key] = entry
+                }
+            }
+
+            let deduped = Array(bestByFilename.values)
+
+            recordings = deduped.compactMap { recordingData -> AudioRecordingFile? in
+                let recording = recordingData.recording
+                guard let recordingName = recording.recordingName else {
+                    return nil
+                }
+
+                let isArchived = recording.isArchived
+                let recordingURL: URL?
+
+                if isArchived {
+                    recordingURL = appCoordinator.getAbsoluteURL(for: recording)
+                        ?? appCoordinator.getStoredURL(for: recording)
+                } else {
+                    recordingURL = appCoordinator.getAbsoluteURL(for: recording)
+                }
+
+                guard let url = recordingURL else {
+                    AppLog.shared.recording("Skipping recording with missing data", level: .debug)
+                    return nil
+                }
+
+                // Non-archived recordings must have a local file
+                if !isArchived && !FileManager.default.fileExists(atPath: url.path) {
+                    AppLog.shared.recording("Skipping recording with missing file", level: .debug)
+                    return nil
+                }
+
+                let date = recording.recordingDate ?? recording.createdAt ?? Date()
+                let duration = recording.duration > 0 ? recording.duration : getRecordingDuration(url: url)
+                let locationData = appCoordinator.loadLocationData(for: recording)
+
+                return AudioRecordingFile(
+                    url: url,
+                    name: recordingName,
+                    date: date,
+                    duration: duration,
+                    locationData: locationData,
+                    isArchived: isArchived,
+                    archivedAt: recording.archivedAt,
+                    archiveNote: recording.archiveNote,
+                    recordingId: recording.id,
+                    storedFileSize: recording.fileSize,
+                    isCloudSyncDisabled: recording.isCloudSyncDisabled
+                )
+            }
+            .sorted { $0.date > $1.date }
+
+            // Geocode locations for all recordings (with rate limiting)
+            loadLocationAddressesBatch(for: recordings)
+        } catch {
+            loadError = "Could not load recordings: \(error.localizedDescription)"
         }
-
-        for entry in recordingsWithData {
-            // Skip imported transcripts - they appear in the Transcripts tab only
-            if entry.recording.audioQuality == "imported" {
-                continue
-            }
-
-            // For archived recordings, use stored URL even if file is missing
-            let url: URL?
-            if entry.recording.isArchived {
-                url = appCoordinator.getAbsoluteURL(for: entry.recording)
-                    ?? appCoordinator.getStoredURL(for: entry.recording)
-            } else {
-                url = appCoordinator.getAbsoluteURL(for: entry.recording)
-            }
-
-            guard let resolvedURL = url else { continue }
-            let key = resolvedURL.lastPathComponent
-            if let existing = bestByFilename[key] {
-                bestByFilename[key] = score(existing) >= score(entry) ? existing : entry
-            } else {
-                bestByFilename[key] = entry
-            }
-        }
-
-        let deduped = Array(bestByFilename.values)
-
-        recordings = deduped.compactMap { recordingData -> AudioRecordingFile? in
-            let recording = recordingData.recording
-            guard let recordingName = recording.recordingName else {
-                return nil
-            }
-
-            let isArchived = recording.isArchived
-            let recordingURL: URL?
-
-            if isArchived {
-                recordingURL = appCoordinator.getAbsoluteURL(for: recording)
-                    ?? appCoordinator.getStoredURL(for: recording)
-            } else {
-                recordingURL = appCoordinator.getAbsoluteURL(for: recording)
-            }
-
-            guard let url = recordingURL else {
-                AppLog.shared.recording("Skipping recording with missing data", level: .debug)
-                return nil
-            }
-
-            // Non-archived recordings must have a local file
-            if !isArchived && !FileManager.default.fileExists(atPath: url.path) {
-                AppLog.shared.recording("Skipping recording with missing file", level: .debug)
-                return nil
-            }
-
-            let date = recording.recordingDate ?? recording.createdAt ?? Date()
-            let duration = recording.duration > 0 ? recording.duration : getRecordingDuration(url: url)
-            let locationData = appCoordinator.loadLocationData(for: recording)
-
-            return AudioRecordingFile(
-                url: url,
-                name: recordingName,
-                date: date,
-                duration: duration,
-                locationData: locationData,
-                isArchived: isArchived,
-                archivedAt: recording.archivedAt,
-                archiveNote: recording.archiveNote,
-                recordingId: recording.id,
-                storedFileSize: recording.fileSize,
-                isCloudSyncDisabled: recording.isCloudSyncDisabled
-            )
-        }
-        .sorted { $0.date > $1.date }
-
-        // Geocode locations for all recordings (with rate limiting)
-        loadLocationAddressesBatch(for: recordings)
     }
 
     private func isGenericName(_ name: String) -> Bool {
@@ -1365,7 +1522,15 @@ struct RecordingsListView: View {
 
             // If no relationships exist, create them on demand
             if relationships == nil {
-                await enhancedFileManager.refreshRelationships(for: recording.url)
+                do {
+                    try await enhancedFileManager.refreshRelationships(for: recording.url)
+                } catch {
+                    AppLog.shared.recording(
+                        "Could not refresh recording relationships before deletion: \(error.localizedDescription)",
+                        level: .error
+                    )
+                    return
+                }
                 relationships = enhancedFileManager.getFileRelationships(for: recording.url)
             }
 
@@ -1384,17 +1549,20 @@ struct RecordingsListView: View {
     }
 
     private func performDirectDeletion(_ recording: AudioRecordingFile) {
-        guard let recordingEntry = appCoordinator.getRecording(url: recording.url),
-              let recordingId = recordingEntry.id else {
+        do {
+            guard let recordingEntry = try appCoordinator.coreDataManager.fetchRecording(url: recording.url),
+                  let recordingId = recordingEntry.id else {
+                throw FileManagementError.relationshipNotFound
+            }
+            try appCoordinator.deleteRecording(id: recordingId)
+            loadRecordings()
+        } catch {
+            loadError = "Could not delete recording: \(error.localizedDescription)"
             AppLog.shared.recording(
-                "Failed to resolve recording for deletion: \(recording.url.lastPathComponent)",
+                "Failed to delete recording \(recording.url.lastPathComponent): \(error)",
                 level: .error
             )
-            return
         }
-
-        appCoordinator.deleteRecording(id: recordingId)
-        loadRecordings()
     }
 
     private func deleteRecordingWithRelationships(_ recording: AudioRecordingFile, preserveSummary: Bool) async {
@@ -1422,7 +1590,15 @@ struct RecordingsListView: View {
         Task {
             // Refresh relationships for all recordings in the background
             for recording in recordings {
-                await enhancedFileManager.refreshRelationships(for: recording.url)
+                do {
+                    try await enhancedFileManager.refreshRelationships(for: recording.url)
+                } catch {
+                    AppLog.shared.recording(
+                        "Recording relationship refresh failed: \(error.localizedDescription)",
+                        level: .error
+                    )
+                    return
+                }
             }
 
             await MainActor.run {
@@ -1438,7 +1614,7 @@ struct RecordingsListView: View {
         VStack(spacing: 6) {
             HStack {
                 Image(systemName: "info.circle")
-                    .foregroundColor(.blue)
+                    .foregroundColor(.bisonActionForeground)
                 Text(selectionAction.instruction)
                     .font(.subheadline)
                     .fontWeight(.medium)
@@ -1503,27 +1679,28 @@ struct RecordingsListView: View {
             return
         }
 
-        // Check if either recording has transcripts or summaries
-        var issues: [String] = []
-
-        if let firstEntry = appCoordinator.getRecording(url: firstRecording.url),
-           let firstId = firstEntry.id {
-            if appCoordinator.getTranscript(for: firstId) != nil {
-                issues.append("'\(firstRecording.name)' has a transcript")
+        // Check if either recording has transcripts or summaries. Every read
+        // here authorizes a later destructive combine, so a store failure must
+        // stop the flow instead of looking like an empty recording.
+        let issues: [String]
+        do {
+            var detectedIssues: [String] = []
+            for (recording, label) in [(firstRecording, firstRecording.name), (secondRecording, secondRecording.name)] {
+                guard let entry = try appCoordinator.coreDataManager.fetchRecording(url: recording.url),
+                      let recordingId = entry.id else {
+                    throw CoreDataDeletionError.recordingNotFound(recording.recordingId ?? UUID())
+                }
+                if try appCoordinator.coreDataManager.fetchTranscript(for: recordingId) != nil {
+                    detectedIssues.append("'\(label)' has a transcript")
+                }
+                if try appCoordinator.coreDataManager.fetchSummary(for: recordingId) != nil {
+                    detectedIssues.append("'\(label)' has a summary")
+                }
             }
-            if appCoordinator.getSummary(for: firstId) != nil {
-                issues.append("'\(firstRecording.name)' has a summary")
-            }
-        }
-
-        if let secondEntry = appCoordinator.getRecording(url: secondRecording.url),
-           let secondId = secondEntry.id {
-            if appCoordinator.getTranscript(for: secondId) != nil {
-                issues.append("'\(secondRecording.name)' has a transcript")
-            }
-            if appCoordinator.getSummary(for: secondId) != nil {
-                issues.append("'\(secondRecording.name)' has a summary")
-            }
+            issues = detectedIssues
+        } catch {
+            loadError = "Could not verify the selected recordings before combining: \(error.localizedDescription)"
+            return
         }
 
         if !issues.isEmpty {
@@ -1553,8 +1730,7 @@ struct RecordingsListView: View {
 
     private func restoreArchivedAudio(_ recording: AudioRecordingFile) {
         guard restoringArchiveRecordingId == nil else { return }
-        guard let recordingId = recording.recordingId,
-              let recordingEntry = appCoordinator.getRecording(id: recordingId) else {
+        guard let recordingId = recording.recordingId else {
             archiveRestoreError = "Could not find this recording in storage."
             return
         }
@@ -1563,11 +1739,23 @@ struct RecordingsListView: View {
 
         Task { @MainActor in
             do {
-                _ = try RecordingArchiveService.shared.restoreArchivedRecording(recordingEntry)
+                guard let recordingEntry = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
+                    throw CoreDataDeletionError.recordingNotFound(recordingId)
+                }
+                let outcome = try RecordingArchiveService.shared.restoreArchivedRecording(recordingEntry)
                 loadRecordings()
                 refreshFileRelationships()
                 if let restoredRecording = recordings.first(where: { $0.recordingId == recordingId }) {
                     openOrSelectRecording(restoredRecording)
+                }
+                // The recording is back either way. When its archived copy could
+                // not be retired, that copy is left in the archive location the
+                // user chose, where only they can remove it — so say where it is
+                // rather than leaving it to quietly occupy their storage.
+                if let retainedSource = outcome.retainedArchiveSource {
+                    archiveRestoreError = "This recording was restored, but its archived copy "
+                        + "(\(retainedSource)) could not be removed. You can delete it there when "
+                        + "you no longer need it."
                 }
             } catch {
                 archiveRestoreError = error.localizedDescription
@@ -1577,20 +1765,32 @@ struct RecordingsListView: View {
     }
 
     private func clearLocalArchiveState(_ recording: AudioRecordingFile) {
-        guard let recordingId = recording.recordingId,
-              let recordingEntry = appCoordinator.getRecording(id: recordingId) else {
+        guard let recordingId = recording.recordingId else {
             archiveRestoreError = "Could not find this recording in storage."
             return
         }
 
-        RecordingArchiveService.shared.clearArchiveFlags(for: recordingEntry)
-        loadRecordings()
-        refreshFileRelationships()
+        do {
+            guard let recordingEntry = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
+                throw CoreDataDeletionError.recordingNotFound(recordingId)
+            }
+            try RecordingArchiveService.shared.clearArchiveFlags(for: recordingEntry)
+            loadRecordings()
+            refreshFileRelationships()
+        } catch {
+            archiveRestoreError = "Could not save the archive state: \(error.localizedDescription)"
+        }
     }
 
     private func prepareArchiveFromSelection() {
         let selectedURLs = selectedRecordings
-        let allRecordings = appCoordinator.getAllRecordingsWithData()
+        let allRecordings: [(recording: RecordingEntry, transcript: TranscriptData?, summary: EnhancedSummaryData?)]
+        do {
+            allRecordings = try appCoordinator.getAllRecordingsWithData()
+        } catch {
+            loadError = "Could not prepare the archive: \(error.localizedDescription)"
+            return
+        }
         recordingsToArchive = allRecordings.compactMap { entry -> RecordingEntry? in
             guard let url = appCoordinator.getAbsoluteURL(for: entry.recording),
                   selectedURLs.contains(url) else { return nil }
@@ -1657,16 +1857,26 @@ struct RecordingsListView: View {
                 .pickerStyle(.wheel)
                 .frame(height: 120)
 
-                let matchCount = RecordingArchiveService.shared.recordingsOlderThan(days: archiveOlderThanDays).count
-                Text("\(matchCount) recording\(matchCount == 1 ? "" : "s") match")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                if let matchCount = archiveOlderThanMatchCount {
+                    Text("\(matchCount) recording\(matchCount == 1 ? "" : "s") match")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("Unable to verify matching recordings")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
 
                 Spacer()
 
                 Button(action: {
                     showingArchiveOlderThan = false
-                    recordingsToArchive = RecordingArchiveService.shared.recordingsOlderThan(days: archiveOlderThanDays)
+                    do {
+                        recordingsToArchive = try RecordingArchiveService.shared.fetchRecordingsOlderThan(days: archiveOlderThanDays)
+                    } catch {
+                        loadError = "Could not verify recordings for archive: \(error.localizedDescription)"
+                        return
+                    }
                     if !recordingsToArchive.isEmpty {
                         removeLocalAfterArchive = false
                         showingArchiveConfirmation = true
@@ -1679,10 +1889,10 @@ struct RecordingsListView: View {
                         .padding()
                         .background(
                             RoundedRectangle(cornerRadius: 12)
-                                .fill(matchCount > 0 ? Color.accentColor : Color.gray)
+                                .fill((archiveOlderThanMatchCount ?? 0) > 0 ? Color.bisonPrimaryAction : Color.gray)
                         )
                 }
-                .disabled(matchCount == 0)
+                .disabled(archiveOlderThanMatchCount == nil || archiveOlderThanMatchCount == 0)
                 .padding(.horizontal)
 
                 Button("Cancel") {
@@ -1692,6 +1902,16 @@ struct RecordingsListView: View {
                 .padding(.bottom, 20)
             }
             .navigationBarHidden(true)
+            .task(id: archiveOlderThanDays) {
+                do {
+                    archiveOlderThanMatchCount = try RecordingArchiveService.shared
+                        .fetchRecordingsOlderThan(days: archiveOlderThanDays)
+                        .count
+                } catch {
+                    archiveOlderThanMatchCount = nil
+                    loadError = "Could not verify recordings for archive: \(error.localizedDescription)"
+                }
+            }
         }
         .presentationDetents([.medium])
     }

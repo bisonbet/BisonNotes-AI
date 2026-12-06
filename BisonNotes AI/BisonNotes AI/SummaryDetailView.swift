@@ -35,10 +35,18 @@ struct SummaryDetailView: View {
     @State private var summaryData: EnhancedSummaryData
     @Environment(\.dismiss) private var dismiss
     @Environment(\.nativeMacPresentationContext) private var nativeMacPresentationContext
+    @Environment(\.embeddedDetailClose) private var embeddedDetailClose
     @EnvironmentObject var appCoordinator: AppDataCoordinator
     @State private var locationAddress: String?
     @ObservedObject private var processingManager = BackgroundProcessingManager.shared
     @State private var isRegenerating = false
+    /// The prompt Regenerate uses, starting from this summary's own.
+    @State private var regenerationPromptID: String
+    /// A transcript this short is shown as-is, so no prompt would run and the
+    /// picker is hidden.
+    @State private var transcriptIsShownAsIs = false
+    @AppStorage(BetaFeatures.masterStorageKey) private var betaFeaturesEnabled = false
+    @AppStorage(BetaFeature.customSummaryPrompt.storageKey) private var summaryPromptBetaEnabled = false
     @State private var regeneratingJobId: UUID?
     @State private var showingRegenerationAlert = false
     @State private var regenerationError: String?
@@ -108,6 +116,30 @@ struct SummaryDetailView: View {
     init(recording: RecordingFile, summaryData: EnhancedSummaryData) {
         self.recording = recording
         self._summaryData = State(initialValue: summaryData)
+        self._regenerationPromptID = State(initialValue: Self.regenerationPromptID(for: summaryData))
+    }
+
+    /// The summary's own prompt if it still exists; otherwise Default.
+    private static func regenerationPromptID(for summary: EnhancedSummaryData) -> String {
+        guard let id = summary.promptTemplate?.id,
+              SummaryPromptLibrary.prompt(id: id) != nil else {
+            return SummaryPrompt.defaultID
+        }
+        return id
+    }
+
+    /// The prompt name the summary was made with, noting a deleted prompt.
+    private var summaryPromptDisplayName: String {
+        guard let template = summaryData.promptTemplate else {
+            return SummaryPromptTemplate.standard.displayName
+        }
+        return SummaryPromptLibrary.prompt(id: template.id) == nil
+            ? "\(template.displayName) (deleted)"
+            : template.displayName
+    }
+
+    private var isSummaryPromptBetaEnabled: Bool {
+        betaFeaturesEnabled && summaryPromptBetaEnabled
     }
 
     private var isNativeMacSummaryWindow: Bool {
@@ -144,17 +176,17 @@ struct SummaryDetailView: View {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
             #else
-            HStack(spacing: 4) {
-                if isExporting {
+            if isExporting {
+                HStack(spacing: 4) {
                     ProgressView()
                         .scaleEffect(0.8)
                     Text(activeExportFormat.map { "Exporting \($0.displayName)..." } ?? "Exporting...")
                         .font(.caption)
-                } else {
-                    Image(systemName: "square.and.arrow.up")
-                    Text("Export")
-                        .font(.caption)
                 }
+            } else {
+                // A plain Label lets iPhone Duo show this as a symbol in its
+                // vertical bar.
+                Label("Export", systemImage: "square.and.arrow.up")
             }
             #endif
         }
@@ -166,8 +198,30 @@ struct SummaryDetailView: View {
         .accessibilityHint("Choose PDF or RTF export format.")
     }
 
-    var body: some View {
-        NavigationStack {
+    /// A detail embedded in a list/detail split already sits in its column's
+    /// navigation stack, and closing it clears the list's selection.
+    @ViewBuilder
+    private var navigationContainer: some View {
+        if embeddedDetailClose != nil {
+            detailContent
+        } else {
+            NavigationStack {
+                detailContent
+            }
+        }
+    }
+
+    /// Closes this summary: clears the split view's selection when embedded,
+    /// otherwise dismisses the sheet or window.
+    private func close() {
+        if let embeddedDetailClose {
+            embeddedDetailClose()
+        } else {
+            dismiss()
+        }
+    }
+
+    private var detailContent: some View {
             Group {
                 #if os(macOS)
                 // Native Form can size itself to all rows when hosted in a
@@ -213,15 +267,26 @@ struct SummaryDetailView: View {
                     }
                 }
                 #else
-                ToolbarItem(placement: .navigationBarLeading) {
-                    exportToolbarButton
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") { dismiss() }
+                if embeddedDetailClose != nil {
+                    // The detail column's bar: Export is its main action, and
+                    // there is nothing to dismiss.
+                    ToolbarItem(placement: .primaryAction) {
+                        exportToolbarButton
+                    }
+                } else {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        exportToolbarButton
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        SheetDoneButton { dismiss() }
+                    }
                 }
                 #endif
             }
-        }
+    }
+
+    var body: some View {
+        navigationContainer
         .configurationWarnings(
             showingTranscriptionWarning: .constant(false),
             showingAIWarning: $showingAIWarning,
@@ -229,7 +294,7 @@ struct SummaryDetailView: View {
         )
         .focusedSceneValue(
             \.summaryExportAction,
-            SummaryExportAction {
+            SummaryExportAction(summaryID: summaryData.id) {
                 showingExportFormatPicker = true
             }
         )
@@ -264,7 +329,11 @@ struct SummaryDetailView: View {
                             // necessary on layouts where dismiss() doesn't tear the view
                             // down (e.g. iPad split-view detail column).
                             refreshSummaryFromCoreData()
-                            dismiss()
+                            // In a split view the refreshed summary stays on
+                            // screen; a sheet closes as before.
+                            if embeddedDetailClose == nil {
+                                dismiss()
+                            }
                         } else if job.status.isError {
                             regenerationError = job.status.errorMessage ?? "Regeneration failed"
                             showingRegenerationAlert = true
@@ -338,21 +407,51 @@ struct SummaryDetailView: View {
             }
         }
         .confirmationDialog("Choose Export Format", isPresented: $showingExportFormatPicker, titleVisibility: .visible) {
-            Button {
-                export(format: .pdf)
-            } label: {
-                Text("PDF – Full summary with map (best for printing & sharing)")
-            }
+            // A recording's location is often the user's home, and a PDF embeds a
+            // map of it. Whenever there is one, every format is offered with and
+            // without it, so sharing a summary never shares where it was made
+            // unless the user chose that.
+            if recording.locationData != nil {
+                Button {
+                    export(format: .pdf, includeLocation: true)
+                } label: {
+                    Text("PDF – Full summary with location and map")
+                }
 
-            Button {
-                export(format: .rtf)
-            } label: {
-                Text("RTF (Word/Pages) – Editable, no map")
+                Button {
+                    export(format: .pdf, includeLocation: false)
+                } label: {
+                    Text("PDF – Without location")
+                }
+
+                Button {
+                    export(format: .rtf, includeLocation: true)
+                } label: {
+                    Text("RTF (Word/Pages) – Editable, with location")
+                }
+
+                Button {
+                    export(format: .rtf, includeLocation: false)
+                } label: {
+                    Text("RTF (Word/Pages) – Editable, without location")
+                }
+            } else {
+                Button {
+                    export(format: .pdf, includeLocation: false)
+                } label: {
+                    Text("PDF – Full summary (best for printing & sharing)")
+                }
+
+                Button {
+                    export(format: .rtf, includeLocation: false)
+                } label: {
+                    Text("RTF (Word/Pages) – Editable")
+                }
             }
 
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("Export includes summary, tasks, reminders, and processing details.")
+            Text(exportDialogMessage)
         }
         .fileImporter(
             isPresented: $showingAttachmentPicker,
@@ -382,7 +481,7 @@ struct SummaryDetailView: View {
                     }
                     #else
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Done") { showingTextAttachment = false }
+                        SheetDoneButton { showingTextAttachment = false }
                     }
                     #endif
                 }
@@ -405,7 +504,7 @@ struct SummaryDetailView: View {
                             }
                             #else
                             ToolbarItem(placement: .navigationBarTrailing) {
-                                Button("Done") { showingPDFAttachment = false }
+                                SheetDoneButton { showingPDFAttachment = false }
                             }
                             #endif
                         }
@@ -671,7 +770,7 @@ struct SummaryDetailView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 10)
-                        .background(isUpdatingLocation ? Color.gray : Color.blue)
+                        .background(isUpdatingLocation ? Color.gray : Color.bisonPrimaryAction)
                         .cornerRadius(8)
                     }
                     .disabled(isUpdatingLocation)
@@ -702,7 +801,7 @@ struct SummaryDetailView: View {
                 HStack {
                     Image(systemName: "calendar.circle.fill")
                         .font(.title3)
-                        .foregroundColor(.blue)
+                        .foregroundColor(.bisonActionForeground)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Recording Date & Time")
@@ -761,7 +860,7 @@ struct SummaryDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "info.circle")
-                    .foregroundColor(.blue)
+                    .foregroundColor(.bisonActionForeground)
                 Text("Metadata")
                     .font(.headline)
                     .accessibilityAddTraits(.isHeader)
@@ -772,8 +871,15 @@ struct SummaryDetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 metadataRow(title: "AI Engine", value: summaryData.aiEngine, icon: "cpu")
                 metadataRow(title: "AI Model", value: summaryData.aiModel, icon: "brain.head.profile")
+                if isSummaryPromptBetaEnabled {
+                    metadataRow(
+                        title: "Summary Prompt",
+                        value: summaryPromptDisplayName,
+                        icon: "text.bubble"
+                    )
+                }
                 metadataRow(title: "Generation Time", value: formatDate(summaryData.generatedAt), icon: "clock.arrow.circlepath")
-                metadataRow(title: "Content Type", value: summaryData.contentType.rawValue, icon: "doc.text")
+                metadataRow(title: "Content Type", value: summaryData.contentTypeLabel, icon: "doc.text")
                 metadataRow(title: "Word Count", value: "\(summaryData.wordCount) words", icon: "text.word.spacing")
                 metadataRow(title: "Summary Length", value: summaryData.formattedSummaryLength, icon: "chart.bar.fill")
                 metadataRow(title: "Audio Length", value: recording.durationString, icon: "waveform")
@@ -1108,7 +1214,7 @@ struct SummaryDetailView: View {
             VStack(spacing: 12) {
                 HStack {
                     Image(systemName: "calendar.badge.clock")
-                        .foregroundColor(.blue)
+                        .foregroundColor(.bisonActionForeground)
                     Text("Recording Date & Time")
                         .font(.headline)
                     Spacer()
@@ -1139,7 +1245,7 @@ struct SummaryDetailView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 12)
-                    .background(isUpdatingDate ? Color.gray : Color.blue)
+                    .background(isUpdatingDate ? Color.gray : Color.bisonPrimaryAction)
                     .cornerRadius(10)
                 }
                 .disabled(isUpdatingDate)
@@ -1173,6 +1279,22 @@ struct SummaryDetailView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
+
+                if isSummaryPromptBetaEnabled {
+                    if transcriptIsShownAsIs {
+                        Text("Transcripts of \(SummaryManager.shownAsIsWordLimit) words or fewer are shown as-is, so there's no Summary Prompt to choose.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal)
+                    } else {
+                        SummaryTemplatePicker(promptID: $regenerationPromptID)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal)
+                            .disabled(isRegenerating)
+                    }
+                }
 
                 Button(action: {
                     // Check if AI engine is configured before allowing regeneration
@@ -1357,34 +1479,19 @@ struct SummaryDetailView: View {
 
         Task {
             do {
-                // Clean up attachment files before removing the Core Data entry.
-                try? SummaryAttachmentStore.shared.deleteAll(for: summaryData.id)
-
                 // Delete the summary locally and from iCloud
                 try await appCoordinator.deleteSummary(id: summaryData.id)
                 AppLog.shared.summarization("Summary deleted from Core Data")
 
                 // If this was a preserved summary, also remove the now-empty recording anchor
                 if let recordingId = summaryData.recordingId,
-                   let recording = appCoordinator.getRecording(id: recordingId) {
-                    recording.summaryId = nil
-                    recording.summaryStatus = ProcessingStatus.notStarted.rawValue
-                    recording.lastModified = Date()
-
+                   let recording = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) {
                     let hadNoURL = (recording.recordingURL == nil)
                     let hadNoTranscript = (recording.transcript == nil && recording.transcriptId == nil)
                     if hadNoURL && hadNoTranscript {
                         // Safe to delete the anchor recording entry
-                        appCoordinator.deleteRecording(id: recordingId)
+                        try appCoordinator.deleteRecording(id: recordingId)
                         AppLog.shared.summarization("Deleted empty anchor recording entry after summary deletion", level: .debug)
-                    } else {
-                        // Save the updated recording if we keep it
-                        do {
-                            try appCoordinator.coreDataManager.saveContext()
-                            AppLog.shared.summarization("Recording updated to remove summary reference")
-                        } catch {
-                            AppLog.shared.summarization("Failed to update recording: \(error)", level: .error)
-                        }
                     }
                 } else {
                     AppLog.shared.summarization("Recording no longer exists (orphaned summary) - skipping recording update", level: .debug)
@@ -1395,7 +1502,7 @@ struct SummaryDetailView: View {
                 appCoordinator.objectWillChange.send()
 
                 AppLog.shared.summarization("Summary deletion completed")
-                dismiss()
+                close()
 
             } catch {
                 AppLog.shared.summarization("Failed to delete summary: \(error)", level: .error)
@@ -1415,13 +1522,20 @@ struct SummaryDetailView: View {
     private func refreshSummaryFromCoreData() {
         guard let recordingEntry = appCoordinator.getRecording(url: recording.url),
               let recordingId = recordingEntry.id,
-              let completeData = appCoordinator.getCompleteRecordingData(id: recordingId),
-              let latestSummary = completeData.summary else {
+              let completeData = appCoordinator.getCompleteRecordingData(id: recordingId) else {
+            return
+        }
+        // The transcript can change (an edit, a re-run) without a new summary.
+        transcriptIsShownAsIs = completeData.transcript.map {
+            SummaryManager.isShownAsIs($0.textForSummarization)
+        } ?? false
+        guard let latestSummary = completeData.summary else {
             return
         }
         if latestSummary.id != summaryData.id {
             AppLog.shared.summarization("Refreshing summary from Core Data, new length: \(latestSummary.summary.count) chars, new model: \(latestSummary.aiModel)", level: .debug)
             summaryData = latestSummary
+            regenerationPromptID = Self.regenerationPromptID(for: latestSummary)
         }
     }
 
@@ -1437,6 +1551,10 @@ struct SummaryDetailView: View {
         let oldSummaryId = summaryData.id
         let recordingURL = summaryData.recordingURL
         let recordingName = summaryData.recordingName
+        // With the beta off the job keeps today's behavior (no template).
+        let promptTemplate = isSummaryPromptBetaEnabled
+            ? SummaryPromptLibrary.prompt(id: regenerationPromptID).map(SummaryPromptTemplate.init(prompt:)) ?? .standard
+            : nil
 
         AppLog.shared.summarization("Queueing summary regeneration", level: .debug)
 
@@ -1447,7 +1565,8 @@ struct SummaryDetailView: View {
                     recordingName: recordingName,
                     engine: selectedEngine,
                     modelName: selectedModel,
-                    replacingSummaryId: oldSummaryId
+                    replacingSummaryId: oldSummaryId,
+                    promptTemplate: promptTemplate
                 )
                 await MainActor.run {
                     regeneratingJobId = jobId
@@ -1542,6 +1661,7 @@ struct SummaryDetailView: View {
                         contentType: summaryData.contentType,
                         aiEngine: summaryData.aiEngine,
                         aiModel: summaryData.aiModel,
+                        promptTemplate: summaryData.promptTemplate,
                         originalLength: summaryData.originalLength,
                         processingTime: summaryData.processingTime,
                         generatedAt: summaryData.generatedAt,
@@ -1608,6 +1728,7 @@ struct SummaryDetailView: View {
                         contentType: summaryData.contentType,
                         aiEngine: summaryData.aiEngine,
                         aiModel: summaryData.aiModel,
+                        promptTemplate: summaryData.promptTemplate,
                         originalLength: summaryData.originalLength,
                         processingTime: summaryData.processingTime,
                         generatedAt: summaryData.generatedAt,
@@ -1642,7 +1763,7 @@ struct SummaryDetailView: View {
 
     private func updateRecordingDateInCoreData(recordingId: UUID, newDate: Date) async throws {
         // For now, we'll use a simple approach - later we'll add the dateSource field
-        guard let recording = appCoordinator.getRecording(id: recordingId) else {
+        guard let recording = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
             throw NSError(domain: "CoreDataManager", code: 404, userInfo: [NSLocalizedDescriptionKey: "Recording not found"])
         }
 
@@ -1693,7 +1814,7 @@ struct SummaryDetailView: View {
     }
 
     private func updateRecordingLocationInCoreData(recordingId: UUID, locationData: LocationData) async throws {
-        guard let recording = appCoordinator.getRecording(id: recordingId) else {
+        guard let recording = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
             throw NSError(domain: "CoreDataManager", code: 404, userInfo: [NSLocalizedDescriptionKey: "Recording not found"])
         }
 
@@ -1831,6 +1952,7 @@ struct SummaryDetailView: View {
             contentType: summaryData.contentType,
             aiEngine: summaryData.aiEngine,
             aiModel: summaryData.aiModel,
+            promptTemplate: summaryData.promptTemplate,
             originalLength: summaryData.originalLength,
             processingTime: summaryData.processingTime,
             generatedAt: summaryData.generatedAt,
@@ -1843,7 +1965,16 @@ struct SummaryDetailView: View {
 
     // MARK: - Export Functions
 
-    private func export(format: ExportFormat) {
+    /// Names the place a with-location export would include, so the choice is
+    /// made knowing what gets shared.
+    private var exportDialogMessage: String {
+        let base = "Export includes summary, tasks, reminders, and processing details."
+        guard let locationData = recording.locationData else { return base }
+        let place = locationAddress ?? locationData.address ?? locationData.coordinateString
+        return base + " \"With location\" also includes \(place)" + " and, in a PDF, a map of it."
+    }
+
+    private func export(format: ExportFormat, includeLocation: Bool) {
         guard !isExporting else { return }
 
         isExporting = true
@@ -1862,14 +1993,14 @@ struct SummaryDetailView: View {
                 case .pdf:
                     exportData = try await PDFExportService.shared.generatePDF(
                         summaryData: summaryData,
-                        locationData: recording.locationData,
-                        locationAddress: locationAddress
+                        locationData: includeLocation ? recording.locationData : nil,
+                        locationAddress: includeLocation ? locationAddress : nil
                     )
                 case .rtf:
                     exportData = try RTFExportService.shared.generateDocument(
                         summaryData: summaryData,
-                        locationData: recording.locationData,
-                        locationAddress: locationAddress
+                        locationData: includeLocation ? recording.locationData : nil,
+                        locationAddress: includeLocation ? locationAddress : nil
                     )
                 }
 
@@ -2084,7 +2215,7 @@ struct EnhancedTaskRowView: View {
 
     private var categoryColor: Color {
         switch task.category {
-        case .call: return .blue
+        case .call: return .bisonActionForeground
         case .meeting: return .orange
         case .purchase: return .green
         case .research: return .indigo
@@ -2272,7 +2403,7 @@ struct EnhancedReminderRowView: View {
         case .immediate: return .red
         case .today: return .orange
         case .thisWeek: return .yellow
-        case .later: return .blue
+        case .later: return .bisonActionForeground
         }
     }
 }
@@ -2426,7 +2557,7 @@ struct TitleSelectorView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
                                     Image(systemName: "brain.head.profile")
-                                        .foregroundColor(.blue)
+                                        .foregroundColor(.bisonActionForeground)
                                     Text("AI-Generated Titles")
                                         .font(.headline)
                                     Spacer()
@@ -2482,6 +2613,7 @@ struct TitleSelectorView: View {
                                             #endif
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .tint(.bisonPrimaryAction)
                                         .disabled(customTitleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                     }
                                 }
@@ -2526,7 +2658,7 @@ struct TitleSelectorView: View {
                 }
                 #else
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
+                    SheetDoneButton {
                         dismiss()
                     }
                 }
@@ -2642,7 +2774,7 @@ struct DateTimeEditorView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Image(systemName: "clock.arrow.circlepath")
-                            .foregroundColor(.blue)
+                            .foregroundColor(.bisonActionForeground)
                         Text("Current Date & Time")
                             .font(.headline)
                         Spacer()
@@ -2740,7 +2872,7 @@ struct DateTimeEditorView: View {
                                 .font(.body)
                                 .fontWeight(.medium)
                                 .foregroundColor(.white)
-                                .background(Color.blue)
+                                .background(Color.bisonPrimaryAction)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
 
@@ -2787,7 +2919,7 @@ struct DateTimeEditorView: View {
                 }
                 #else
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         dismiss()
                     }
                 }
@@ -2884,7 +3016,7 @@ struct LocationPickerView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
                                 Image(systemName: "location")
-                                    .foregroundColor(.blue)
+                                    .foregroundColor(.bisonActionForeground)
                                 Text("Use Current Location")
                                     .font(.headline)
                                 Spacer()
@@ -2908,7 +3040,7 @@ struct LocationPickerView: View {
                                 .font(.body)
                                 .fontWeight(.medium)
                                 .foregroundColor(.white)
-                                .background(isGettingCurrentLocation ? Color.gray : Color.blue)
+                                .background(isGettingCurrentLocation ? Color.gray : Color.bisonPrimaryAction)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
                             .disabled(isGettingCurrentLocation)
@@ -3034,6 +3166,7 @@ struct LocationPickerView: View {
                                             useManualLocation()
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .tint(.bisonPrimaryAction)
                                         .disabled(!isValidManualEntry)
                                     }
                                 }
@@ -3077,7 +3210,7 @@ struct LocationPickerView: View {
                 }
                 #else
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         dismiss()
                     }
                 }
@@ -3397,7 +3530,7 @@ struct LocationResultRow: View {
             HStack(spacing: 12) {
                 Image(systemName: "mappin.circle")
                     .font(.title2)
-                    .foregroundColor(.blue)
+                    .foregroundColor(.bisonActionForeground)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(result.name)
@@ -3599,6 +3732,7 @@ private struct StaticLocationMapView: View {
 
     @State private var snapshotImage: UIImage?
     @State private var isLoadingSnapshot = false
+    @Environment(\.displayScale) private var displayScale
 
     private var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(
@@ -3673,7 +3807,7 @@ private struct StaticLocationMapView: View {
             return
         }
 
-        let scale = await MainActor.run { UIScreen.main.scale }
+        let scale = await MainActor.run { displayScale }
         let signature = locationSignature
 
         if let storedImage = await loadStoredSnapshot(scale: scale, signature: signature) {
@@ -4066,7 +4200,7 @@ private struct NoteEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         dismiss()
                     }
                     #if os(macOS)
@@ -4074,7 +4208,7 @@ private struct NoteEditorSheet: View {
                     #endif
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    SheetConfirmButton(title: "Save") {
                         if onSave(draft) {
                             text = draft
                             dismiss()

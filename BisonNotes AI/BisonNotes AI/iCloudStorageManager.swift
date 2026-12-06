@@ -5,6 +5,14 @@ import Network
 import CoreData
 import Synchronization
 
+/// The upload plan predates a newly committed local removal. Its outbox entry
+/// stays durable; the next pass must flush it before taking another snapshot.
+struct CloudSyncLocalRemovalError: LocalizedError {
+    var errorDescription: String? {
+        "An item was removed during iCloud sync. Sync will retry with the deletion applied."
+    }
+}
+
 // MARK: - Sync Status
 
 enum SyncStatus: Equatable {
@@ -155,6 +163,31 @@ enum NetworkStatus: Sendable {
 
 // MARK: - iCloud Storage Manager
 
+private enum PendingCloudMutationReadError: LocalizedError {
+    case storeUnavailable
+    case legacyMigrationFailed
+    case mutationIdentityMismatch
+
+    var errorDescription: String? {
+        switch self {
+        case .storeUnavailable:
+            return "The pending iCloud mutation store is unavailable."
+        case .legacyMigrationFailed:
+            return "The pending iCloud mutation migration did not complete."
+        case .mutationIdentityMismatch:
+            return "The pending iCloud mutation does not match the requested operation."
+        }
+    }
+}
+
+private enum PendingCloudMutationAcknowledgementError: LocalizedError {
+    case persistenceFailed
+
+    var errorDescription: String? {
+        "The completed iCloud mutation could not be acknowledged locally."
+    }
+}
+
 @MainActor
 class iCloudStorageManager: ObservableObject {
 
@@ -189,6 +222,7 @@ class iCloudStorageManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: "iCloudSyncEnabled")
             if isEnabled {
+                guard shouldUseRealCloudKit else { return }
                 Task {
                     await enableiCloudSync()
                 }
@@ -357,6 +391,11 @@ class iCloudStorageManager: ObservableObject {
     private let syncPreferences: any CloudSyncPreferencesStore
     private let syncMetricsSink: (any CloudSyncMetricsSink)?
 
+    private var shouldUseRealCloudKit: Bool {
+        injectedTransport == nil &&
+            !ProcessInfo.processInfo.arguments.contains("--disable-cloud-services")
+    }
+
     private var cachedTransport: (any CloudKitTransport)?
     private var cachedExecutor: CloudKitBatchExecutor?
     private var cachedContentIndexCoordinator: CloudContentIndexCoordinator?
@@ -407,9 +446,16 @@ class iCloudStorageManager: ObservableObject {
 
     #if DEBUG
     private var restoredAudioFileManagerForTesting: FileManager?
+    private var pendingMutationSaveFailureForTesting: (any Error)?
 
     func setRestoredAudioFileManagerForTesting(_ fileManager: FileManager?) {
         restoredAudioFileManagerForTesting = fileManager
+    }
+
+    /// Fails only the isolated outbox save used by E's acknowledgement tests.
+    /// The production path never sets this seam.
+    func setPendingMutationSaveFailureForTesting(_ error: (any Error)?) {
+        pendingMutationSaveFailureForTesting = error
     }
     #endif
 
@@ -472,9 +518,15 @@ class iCloudStorageManager: ObservableObject {
             return
         }
 
-        // Defer CloudKit initialization to avoid crashes during view setup
-        Task {
-            await initializeCloudKit()
+        // Defer CloudKit initialization to avoid crashes during view setup.
+        // Do not create a CloudKit container when sync is disabled; the
+        // unsigned UI-test host also intentionally passes this argument
+        // without an iCloud entitlement. Enabling sync later still performs
+        // initialization through enableiCloudSync().
+        if isEnabled && shouldUseRealCloudKit {
+            Task {
+                await initializeCloudKit()
+            }
         }
 
         // Enable performance tracking for iCloud operations
@@ -755,12 +807,20 @@ class iCloudStorageManager: ObservableObject {
         // account, so the remembered absence stops being true the moment it runs.
         Self.setLegacySummaryRecordsKnownAbsent(false)
 
-        // A summary can already be queued when the user deletes it. The tombstones
-        // are read once for the whole batch — this used to be one query per summary.
-        let deletionTargets = (try? await fetchDeletionTargets()) ?? CloudDeletionTargets()
-        let pendingRecordingIds = Set(pendingCloudDeletionMarkers.map(\.recordingId))
-        let pendingSummaryIds = Set(pendingSummaryCloudRemovals.map(\.summaryId))
-        let pendingTranscriptIds = Set(pendingTranscriptCloudRemovals.map(\.transcriptId))
+        // A summary can already be queued when the user deletes it. Both sources
+        // are authoritative reads: a failed cloud tombstone read or outbox read
+        // must stop this publisher rather than look like "nothing is deleted".
+        let deletionTargets = try await fetchDeletionTargets()
+        let pendingMutations = try readPendingCloudMutations()
+        let pendingRecordingIds = Set(
+            pendingMutations.filter { $0.kind == .recordingDeletion }.map(\.targetId)
+        )
+        let pendingSummaryIds = Set(
+            pendingMutations.filter { $0.kind == .summaryRemoval }.map(\.targetId)
+        )
+        let pendingTranscriptIds = Set(
+            pendingMutations.filter { $0.kind == .transcriptRemoval }.map(\.targetId)
+        )
 
         var summariesToSync: [EnhancedSummaryData] = []
         for summary in summaries {
@@ -828,6 +888,7 @@ class iCloudStorageManager: ObservableObject {
             contentType: summary.contentType,
             aiEngine: summary.aiEngine,
             aiModel: summary.aiModel,
+            promptTemplate: summary.promptTemplate,
             originalLength: summary.originalLength,
             processingTime: summary.processingTime,
             generatedAt: summary.generatedAt,
@@ -883,7 +944,7 @@ class iCloudStorageManager: ObservableObject {
         AppLog.shared.iCloudSync("Manual full sync requested")
         // Core Data is the authoritative local summary store. SummaryManager only exposes
         // this read-through for callers that do not already have an AppDataCoordinator.
-        let allSummaries = SummaryManager.shared.getAuthoritativeSummaryData()
+        let allSummaries = try SummaryManager.shared.getAuthoritativeSummaryData()
         try await syncAllSummaries(allSummaries)
     }
 
@@ -953,7 +1014,7 @@ class iCloudStorageManager: ObservableObject {
                     }
                 }
 
-                let deletionTargets = try? await fetchDeletionTargets()
+                let deletionTargets = try await fetchDeletionTargets()
                 summaries = filterDeletedSummaryData(summaries, deletionTargets: deletionTargets)
                 AppLog.shared.iCloudSync("Fetched \(summaries.count) summaries from iCloud", level: .debug)
                 return summaries
@@ -1074,7 +1135,7 @@ class iCloudStorageManager: ObservableObject {
             AppLog.shared.iCloudSync("Found \(cloudSummaries.count) summaries in iCloud", level: .debug)
 
             // Get local summary IDs from Core Data for comparison
-            let localSummaries = appCoordinator.coreDataManager.getAllSummaries()
+            let localSummaries = try appCoordinator.coreDataManager.getAllSummaries()
             let localSummaryIds = Set(localSummaries.compactMap { $0.id })
 
             AppLog.shared.iCloudSync("Found \(localSummaries.count) local summaries", level: .debug)
@@ -1133,7 +1194,7 @@ class iCloudStorageManager: ObservableObject {
             cursor = nextCursor
         }
 
-        let deletionTargets = try? await fetchDeletionTargets()
+        let deletionTargets = try await fetchDeletionTargets()
         return filterDeletedSummaryData(summaries, deletionTargets: deletionTargets)
     }
 
@@ -1271,7 +1332,7 @@ class iCloudStorageManager: ObservableObject {
             .values
             .map { $0 }
 
-        let deletionTargets = try? await fetchDeletionTargets()
+        let deletionTargets = try await fetchDeletionTargets()
         let filteredSummaries = filterDeletedSummaryData(Array(uniqueSummaries), deletionTargets: deletionTargets)
         let duplicateCount = allSummaries.count - uniqueSummaries.count
         let duplicateSuffix = duplicateCount > 0 ? "; removed \(duplicateCount) duplicates" : ""
@@ -1289,7 +1350,7 @@ class iCloudStorageManager: ObservableObject {
         guard let database = database else { return [] }
 
         // Get all summaries from Core Data to get their IDs
-        let localSummaries = appCoordinator.coreDataManager.getAllSummaries()
+        let localSummaries = try appCoordinator.coreDataManager.getAllSummaries()
 
         var foundSummaries: [EnhancedSummaryData] = []
         var checkedUUIDs: Set<String> = Set()
@@ -1625,13 +1686,13 @@ class iCloudStorageManager: ObservableObject {
         if let cloudRecordingId = cloudSummary.recordingId {
             // A cloud recording UUID is authoritative. Do not map it to another local
             // recording by filename when the UUID is present.
-            localRecordingId = appCoordinator.getRecording(id: cloudRecordingId)?.id
+            localRecordingId = try appCoordinator.coreDataManager.fetchRecording(id: cloudRecordingId)?.id
         } else {
-            localRecordingId = appCoordinator.getRecording(url: cloudSummary.recordingURL)?.id
+            localRecordingId = try appCoordinator.coreDataManager.fetchRecording(url: cloudSummary.recordingURL)?.id
         }
 
         if let localRecordingId,
-           appCoordinator.coreDataManager.getRecording(id: localRecordingId)?.isCloudSyncDisabled == true {
+           try appCoordinator.coreDataManager.fetchRecording(id: localRecordingId)?.isCloudSyncDisabled == true {
             AppLog.shared.iCloudSync("Skipping cloud summary for a recording marked Keep on This Device", level: .debug)
             return false
         }
@@ -1860,7 +1921,7 @@ class iCloudStorageManager: ObservableObject {
     /// A cold launch forces one; the activation notification that follows it a
     /// moment later finds that run in flight and joins it, so the pair produces one
     /// sync rather than two.
-    func shouldStartRoutineSnapshot(force: Bool, appCoordinator: AppDataCoordinator? = nil) -> Bool {
+    func shouldStartRoutineSnapshot(force: Bool, appCoordinator: AppDataCoordinator? = nil) async throws -> Bool {
         guard isEnabled else { return false }
         if force { return true }
         // Never start work CloudKit has asked us to hold off on.
@@ -1871,7 +1932,7 @@ class iCloudStorageManager: ObservableObject {
         // edit then waited out the maintenance window. The backup signature covers
         // every local edit however it was made, so it — not the flag — is the
         // authority on whether there is anything to send.
-        if let appCoordinator, localDataDiffersFromLastBackup(appCoordinator: appCoordinator) {
+        if let appCoordinator, try await localDataDiffersFromLastBackup(appCoordinator: appCoordinator) {
             return true
         }
         guard let lastSuccess = lastSuccessfulRoutineSyncDate else { return true }
@@ -1880,19 +1941,39 @@ class iCloudStorageManager: ObservableObject {
 
     /// Whether the local dataset still matches what the last completed backup sent.
     /// A local Core Data read; far cheaper than the CloudKit round trip it decides.
-    private func localDataDiffersFromLastBackup(appCoordinator: AppDataCoordinator) -> Bool {
+    ///
+    /// It runs on every activation, sync or not, and reads and hashes the whole
+    /// library — so it runs on a background context, not the main actor. Only
+    /// saved rows are seen; every library mutation saves through
+    /// `CoreDataManager`, and queued cloud work is caught by `hasPendingCloudWork`.
+    private func localDataDiffersFromLastBackup(appCoordinator: AppDataCoordinator) async throws -> Bool {
         guard let storedSignature = UserDefaults.standard.string(forKey: Self.backupStateSignatureKey) else {
             return true
         }
 
-        let selection = Self.backupSourceSelection(from: appCoordinator.coreDataManager)
-        let currentSignature = computeBackupStateSignature(
-            recordings: selection.recordings,
-            transcripts: selection.transcripts,
-            summaries: selection.summaries,
-            appCoordinator: appCoordinator,
-            options: currentCloudBackupOptions()
-        )
+        let options = currentCloudBackupOptions()
+        let settings = options.includeSettings
+            ? collectSettingsForBackup(includeSensitiveSettings: options.includeSensitiveSettings)
+            : nil
+        let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        let currentSignature = try await appCoordinator.coreDataManager.performBackgroundRead(
+            operation: "backupSignature"
+        ) { context in
+            let selection = Self.backupSourceSelection(
+                allRecordings: try context.fetch(RecordingEntry.fetchRequest()),
+                allTranscripts: try context.fetch(TranscriptEntry.fetchRequest()),
+                allSummaries: try context.fetch(SummaryEntry.fetchRequest())
+            )
+            let input = Self.backupSignatureInput(
+                recordings: selection.recordings,
+                transcripts: selection.transcripts,
+                summaries: selection.summaries,
+                options: options,
+                settings: settings,
+                documentsURL: documentsURL
+            )
+            return Self.backupStateSignature(for: input)
+        }
         return currentSignature != storedSignature
     }
 
@@ -2089,7 +2170,8 @@ class iCloudStorageManager: ObservableObject {
         record[CloudKitSummaryRecord.contentTypeField] = summary.contentType.rawValue
         record[CloudKitSummaryRecord.aiMethodField] = SummaryMetadataCodec.encode(
             aiEngine: summary.aiEngine,
-            aiModel: summary.aiModel
+            aiModel: summary.aiModel,
+            promptTemplate: summary.promptTemplate
         )
         record[CloudKitSummaryRecord.generatedAtField] = summary.generatedAt
         record[CloudKitSummaryRecord.versionField] = summary.version
@@ -2128,7 +2210,8 @@ class iCloudStorageManager: ObservableObject {
         record[CloudKitSummaryRecord.contentTypeField] = summary.contentType.rawValue
         record[CloudKitSummaryRecord.aiMethodField] = SummaryMetadataCodec.encode(
             aiEngine: summary.aiEngine,
-            aiModel: summary.aiModel
+            aiModel: summary.aiModel,
+            promptTemplate: summary.promptTemplate
         )
         record[CloudKitSummaryRecord.generatedAtField] = summary.generatedAt
         record[CloudKitSummaryRecord.versionField] = summary.version
@@ -2225,6 +2308,7 @@ class iCloudStorageManager: ObservableObject {
             contentType: contentType,
             aiEngine: engine,
             aiModel: decodedMetadata.model,
+            promptTemplate: decodedMetadata.promptTemplate,
             originalLength: originalLength,
             processingTime: processingTime,
             generatedAt: generatedAt,
@@ -2643,6 +2727,8 @@ class iCloudStorageManager: ObservableObject {
         defaults.removeObject(forKey: Self.pendingSummaryRemovalsKey)
         defaults.removeObject(forKey: Self.pendingTranscriptRemovalsKey)
         defaults.removeObject(forKey: Self.pendingImportedAudioRemovalsKey)
+        // Every marker is gone with the erase; a new one must issue explicitly.
+        defaults.removeObject(forKey: Self.issuedDeletionMarkerIdentitiesKey)
         // The erase emptied the account, so "no legacy records" is now trivially
         // true — but it is cleared rather than set, because the next sync should
         // establish that from a scan rather than inherit it from a wipe.
@@ -2654,7 +2740,7 @@ class iCloudStorageManager: ObservableObject {
 
 // MARK: - Robust Backup Models
 
-struct CloudBackupOptions {
+struct CloudBackupOptions: Sendable {
     var includeAudioFiles: Bool
     var includeSettings: Bool
     var includeSensitiveSettings: Bool
@@ -3017,6 +3103,7 @@ extension iCloudStorageManager {
     private static let fieldConfidence = "confidence"
     private static let fieldSegments = "segments"
     private static let fieldSpeakerMappings = "speakerMappings"
+    private static let fieldSelectedRepresentation = "selectedRepresentation"
 
     private static let fieldSummaryText = "summary"
     private static let fieldTasks = "tasks"
@@ -3066,6 +3153,7 @@ extension iCloudStorageManager {
         SummaryDetailLevel.storageKey,
         SummaryThinkingLevel.storageKey,
         "user_preference_time_format",
+        AppAppearance.alwaysDarkKey,
         "WatchIntegrationEnabled",
         "WatchAutoSync",
         "WatchBatteryAware",
@@ -3114,8 +3202,12 @@ extension iCloudStorageManager {
         MLXSwiftSettingsKeys.temperature,
         MLXSwiftSettingsKeys.topK,
         MLXSwiftSettingsKeys.topP,
-        MLXSwiftSettingsKeys.repetitionPenalty
-    ]
+        MLXSwiftSettingsKeys.repetitionPenalty,
+        // Beta: the user's summary prompts and the default for new summaries
+        // follow them to their other devices, with the switches that gate them.
+        SummaryPromptLibrary.storageKey,
+        SummaryPromptLibrary.defaultPromptIDKey
+    ] + BetaFeatures.allStorageKeys
 
     private static let sensitiveSettingKeyFragments: [String] = [
         "apikey",
@@ -3322,6 +3414,14 @@ extension iCloudStorageManager {
             recorder?.finish(result.wasSkippedNoChanges ? .skippedNoChanges : .succeeded)
             return result
         } catch {
+            if error is CloudSyncLocalRemovalError {
+                scheduleDeferredSyncRetry(
+                    until: syncClock.now.addingTimeInterval(1),
+                    appCoordinator: appCoordinator,
+                    reason: .userDeletion,
+                    afterLocalRemoval: true
+                )
+            }
             recorder?.finish(.failed)
             await MainActor.run {
                 self.syncStatus = .failed(error.localizedDescription)
@@ -3347,7 +3447,8 @@ extension iCloudStorageManager {
         let deletionTargets = preflight.deletionTargets
         let importedAudioDeletionTargetIds = deletionTargets.importedAudioRecordings
 
-        let backupSourceSelection = Self.backupSourceSelection(from: appCoordinator.coreDataManager)
+        recorder?.begin(.readLocalState)
+        let backupSourceSelection = try Self.backupSourceSelection(from: appCoordinator.coreDataManager)
         let excludedRecordingIds = backupSourceSelection.excludedRecordingIds
         let recordings = backupSourceSelection.recordings.filter { recording in
             guard let recordingId = recording.id else { return true }
@@ -3387,19 +3488,27 @@ extension iCloudStorageManager {
             )
         }
 
-        let currentBackupStateSignature = computeBackupStateSignature(
+        let currentBackupStateSignature = await computeBackupStateSignature(
             recordings: recordings,
             transcripts: transcripts,
             summaries: summaries,
-            appCoordinator: appCoordinator,
             options: options
         )
-        // Read once for the whole run, the way line ~724 already does for the other
-        // queues. Each read of `pendingImportedAudioRemovals` is a Core Data fetch
-        // that decodes every outbox row; evaluating it per recording inside the
-        // three loops below cost hundreds of fetches per pass for a queue that is
-        // almost always empty.
-        let pendingImportedAudioRecordingIds = Set(pendingImportedAudioRemovals.map(\.recordingId))
+        // Capture removal operations before any network work. A failed outbox
+        // read is a sync failure, not an empty queue: proceeding would allow a locally deleted recording or
+        // imported asset to be published again. Keep the complete mutation
+        // snapshots so the final acknowledgement fences the exact operation that
+        // this run observed, including its local acknowledgement ID.
+        let pendingMutations = try readPendingCloudMutations()
+        let validateRemovals: @MainActor () throws -> Void = { [self] in
+            try validatePendingRemovals(against: pendingMutations)
+        }
+        let pendingImportedAudioMutations = pendingMutations.filter {
+            $0.kind == .importedAudioRemoval
+        }
+        let pendingImportedAudioRecordingIds = Set(
+            pendingImportedAudioMutations.map(\.targetId)
+        )
         if activeManifestMigrationCompleted,
            pendingImportedAudioRecordingIds.isEmpty,
            UserDefaults.standard.string(forKey: Self.backupStateSignatureKey) == currentBackupStateSignature {
@@ -3808,7 +3917,7 @@ extension iCloudStorageManager {
         let losingRecordIDs = Set(recordIDsToDelete)
         recordsToSave.removeAll { losingRecordIDs.contains($0.recordID) }
 
-        let saveOutcome = try await saveBackupRecords(recordsToSave)
+        let saveOutcome = try await saveBackupRecords(recordsToSave, validate: validateRemovals)
         let settledRecords = saveOutcome.settledRecords
         try await deleteBackupRecords(recordIDsToDelete)
 
@@ -3825,26 +3934,22 @@ extension iCloudStorageManager {
         recorder?.begin(.commitManifest)
         // Data operations have all succeeded by here: the manifest never claims a
         // record that failed to upload, and never keeps one that was deleted.
+        try validateRemovals()
         let settledManifest = try await applyManifestDelta(manifestDelta)
+        try validateRemovals()
         recorder?.endPhase()
 
         let settledRecordsByID = Dictionary(uniqueKeysWithValues: settledRecords.map { ($0.recordID, $0) })
-        for pendingRemoval in pendingImportedAudioRemovals {
+        for pendingMutation in pendingImportedAudioMutations {
             let recordID = CKRecord.ID(
                 recordName: makeBackupRecordName(
                     prefix: Self.backupRecordingRecordPrefix,
-                    id: pendingRemoval.recordingId
+                    id: pendingMutation.targetId
                 )
             )
             guard let settledRecord = settledRecordsByID[recordID],
                   !hasAudioBackupFields(settledRecord) else { continue }
-            acknowledgePendingCloudMutation(
-                PendingCloudMutation(
-                    kind: .importedAudioRemoval,
-                    targetId: pendingRemoval.recordingId,
-                    requestedAt: pendingRemoval.requestedAt
-                )
-            )
+            try acknowledgePendingCloudMutation(pendingMutation)
         }
 
         // The settled manifest, not this run's arithmetic on a snapshot that may
@@ -3907,8 +4012,7 @@ extension iCloudStorageManager {
         manifestWasTrusted: Bool,
         recordingRecordNames: Set<String>,
         transcriptRecordNames: Set<String>,
-        summaryRecordNames: Set<String>,
-        includeAudioAssets: Bool = false
+        summaryRecordNames: Set<String>
     ) async throws -> BackupCloudSnapshot {
         var snapshot = BackupCloudSnapshot()
         snapshot.manifest = manifest
@@ -3924,7 +4028,7 @@ extension iCloudStorageManager {
         if !recordingIDs.isEmpty {
             let outcome = try await cloudExecutor.fetch(
                 recordingIDs,
-                desiredKeys: includeAudioAssets ? nil : Self.recordingMetadataKeys
+                desiredKeys: Self.recordingMetadataKeys
             )
             recordMetrics(fetch: outcome)
             try outcome.throwIfIncomplete()
@@ -4048,6 +4152,7 @@ extension iCloudStorageManager {
         updateDoubleField(Self.fieldConfidence, value: transcript.confidence, on: record, changed: &changed)
         updateStringField(Self.fieldSegments, value: transcript.segments, on: record, changed: &changed)
         updateStringField(Self.fieldSpeakerMappings, value: transcript.speakerMappings, on: record, changed: &changed)
+        updateStringField(Self.fieldSelectedRepresentation, value: transcript.selectedRepresentation, on: record, changed: &changed)
         markBackupRecordActive(record, changed: &changed)
     }
 
@@ -4147,17 +4252,20 @@ extension iCloudStorageManager {
         var builders: [String: CloudReviewItemBuilder] = [:]
         let trustedManifest = try await fetchTrustedActiveManifestRecordNames()
 
-        let localRecordings = appCoordinator.coreDataManager.getAllRecordings()
+        let localRecordings = try appCoordinator.coreDataManager.getAllRecordings()
         let localRecordingIds = Set(localRecordings.compactMap { $0.id })
-        let localTranscriptIds = Set(appCoordinator.coreDataManager.getAllTranscripts().compactMap { $0.id })
-        let localSummaryIds = Set(appCoordinator.coreDataManager.getAllSummaries().compactMap { $0.id })
+        let localTranscriptIds = Set(try appCoordinator.coreDataManager.getAllTranscripts().compactMap { $0.id })
+        let localSummaryIds = Set(try appCoordinator.coreDataManager.getAllSummaries().compactMap { $0.id })
         let locallyExcludedRecordingIds = Set(localRecordings.compactMap { recording in
             recording.isCloudSyncDisabled ? recording.id : nil
         })
         let deletionTargets = try await fetchDeletionTargets()
         let deletedRecordingIds = deletionTargets.recordings
 
-        let recordingRecords = try await fetchBackupRecords(recordType: Self.backupRecordingRecordType)
+        let recordingRecords = try await fetchBackupRecords(
+            recordType: Self.backupRecordingRecordType,
+            desiredKeys: Self.recordingMetadataKeys
+        )
         let transcriptRecords = try await fetchBackupRecords(recordType: Self.backupTranscriptRecordType)
         let summaryRecords = try await fetchBackupRecords(recordType: Self.backupSummaryRecordType)
         let legacySummaryRecords = try await fetchLegacySummarySyncRecords()
@@ -4294,7 +4402,12 @@ extension iCloudStorageManager {
         switch kind {
         case .recording:
             builder.hasRecording = true
-            builder.hasAudio = record[Self.fieldAudioAsset] is CKAsset
+            // The review scan fetches `recordingMetadataKeys`, which deliberately
+            // omits `audioAsset`, so testing that field reported every
+            // cloud-only recording as having no audio — right beside the
+            // destructive "Delete from iCloud" action. Derive it from the audio
+            // metadata that scan actually requests.
+            builder.hasAudio = hasAudioBackupFields(record)
             builder.title = builder.title ?? (record[Self.fieldRecordingName] as? String)
             builder.date = builder.date ?? (record[Self.fieldRecordingDate] as? Date)
         case .transcript:
@@ -4668,7 +4781,7 @@ extension iCloudStorageManager {
             #else
             let fileManager = FileManager.default
             #endif
-            let deletionTargets = preflight.deletionTargets
+            var deletionTargets = try deletionTargetsIncludingPendingMutations(preflight.deletionTargets)
 
             let restoreSnapshot: BackupCloudSnapshot
             if let snapshot {
@@ -4684,8 +4797,7 @@ extension iCloudStorageManager {
                     manifestWasTrusted: manifestState.isTrusted,
                     recordingRecordNames: [],
                     transcriptRecordNames: [],
-                    summaryRecordNames: [],
-                    includeAudioAssets: includeAudioFiles
+                    summaryRecordNames: []
                 )
             }
 
@@ -4712,7 +4824,9 @@ extension iCloudStorageManager {
                 // repair — the situations where a full scan is the right tool.
                 recorder?.begin(.fetchCloudSnapshot)
                 let scannedRecordings = try await fetchBackupRecords(
-                    recordType: Self.backupRecordingRecordType)
+                    recordType: Self.backupRecordingRecordType,
+                    desiredKeys: Self.recordingMetadataKeys
+                )
                 let scannedTranscripts = try await fetchBackupRecords(
                     recordType: Self.backupTranscriptRecordType)
                 let scannedSummaries = try await fetchBackupRecords(
@@ -4734,29 +4848,45 @@ extension iCloudStorageManager {
                 }
             }
 
+            let hadContentBackupRecords =
+                !recordingRecords.isEmpty || !transcriptRecords.isEmpty || !summaryRecords.isEmpty
+
             // An imported-audio tombstone is field-level deletion intent. Remove
             // every audio-bearing field before the asset refetch below so a device
             // that still has the placeholder cannot download or upload it again.
-            recordingRecords = recordingRecords.map { record in
-                guard let recordingId = decodeBackupRecordUUID(
-                    recordName: record.recordID.recordName,
-                    prefix: Self.backupRecordingRecordPrefix
-                ), deletionTargets.importedAudioRecordings.contains(recordingId) else {
-                    return record
-                }
-                var changed = false
-                clearImportedAudioFields(on: record, changed: &changed)
-                return record
-            }
+            recordingRecords = removingImportedAudio(from: recordingRecords, targets: deletionTargets)
 
             if includeAudioFiles {
                 // The snapshot skipped audio assets. Bring them down only for the
-                // recordings that are about to be written to disk.
-                recordingRecords = try await recordingRecordsWithAudioAssets(recordingRecords)
+                // recordings whose audio is not already on this device.
+                let localAudioByteCounts = try localAudioByteCountsByRecordingId(
+                    appCoordinator: appCoordinator,
+                    fileManager: fileManager
+                )
+                recordingRecords = try await recordingRecordsWithAudioAssets(
+                    recordingRecords,
+                    localAudioByteCounts: localAudioByteCounts
+                )
             }
 
+            let trustedActiveManifest = try await fetchTrustedActiveManifestRecordNames()
+            var restoredSettings = false
+            var restoredSensitiveSettings = false
+            if restoreSettings {
+                let settingsResult = try await restoreSettingsFromiCloud()
+                restoredSettings = settingsResult.restored
+                restoredSensitiveSettings = settingsResult.includedSensitiveSettings
+            }
+
+            // Local deletions can commit during any of the reads above. From this
+            // read through the content save below there must be no suspension when
+            // applying content: the outbox and the local rows are one actor-owned
+            // decision. In particular, a missing row is not permission to revive it.
+            deletionTargets = try deletionTargetsIncludingPendingMutations(deletionTargets)
+            recordingRecords = removingImportedAudio(from: recordingRecords, targets: deletionTargets)
+
             recorder?.begin(.applyCloudWinners)
-            let locallyExcludedRecordingIds = Set(appCoordinator.coreDataManager.getAllRecordings().compactMap { recording in
+            let locallyExcludedRecordingIds = Set(try appCoordinator.coreDataManager.getAllRecordings().compactMap { recording in
                 recording.isCloudSyncDisabled ? recording.id : nil
             })
             if !locallyExcludedRecordingIds.isEmpty {
@@ -4844,7 +4974,6 @@ extension iCloudStorageManager {
                 return record
             }
 
-            let trustedActiveManifest = try await fetchTrustedActiveManifestRecordNames()
             let deletedRecordingIds = deletionTargets.recordings
             var backupRecordNamesHeldForReview = quarantinedBackupRecordNames
             var heldReviewKeys = Set<String>()
@@ -4905,11 +5034,79 @@ extension iCloudStorageManager {
             summaryRecords = summaryResolution.keptRecords
 
             var recordingsById = [UUID: RecordingEntry]()
-            for recording in appCoordinator.coreDataManager.getAllRecordings() {
+            for recording in try appCoordinator.coreDataManager.getAllRecordings() {
                 if let id = recording.id {
                     recordingsById[id] = recording
                 }
             }
+
+            // What this run will actually materialize content for. Counting every
+            // record in the snapshot was wrong: a child the loops below reject —
+            // quarantined, inactive, or with an undecodable name — would still mark
+            // its parent as having content, so an audio-less parent got created with
+            // nothing attached and the next launch's orphan cleanup deleted it
+            // again. That is the very churn `cloudRecordingHasNothingToRestore`
+            // exists to stop, so the eligibility test has to match the child loops'.
+            func recordingIdsWithRestorableChildren(
+                _ records: [CKRecord],
+                prefix: String,
+                trustedRecordNames: Set<String>,
+                locallyPresentIds: Set<UUID>
+            ) -> Set<UUID> {
+                Set(
+                    records.compactMap { record -> UUID? in
+                        guard let childId = decodeBackupRecordUUID(
+                            recordName: record.recordID.recordName,
+                            prefix: prefix
+                        ),
+                            let recordingId = (record[Self.fieldRecordingId] as? String)
+                                .flatMap(UUID.init(uuidString:))
+                        else {
+                            return nil
+                        }
+                        // An existing local row restores unconditionally; only a
+                        // cloud-only child has to earn its place.
+                        guard locallyPresentIds.contains(childId)
+                                || shouldRestoreCloudOnlyRecord(
+                                    record,
+                                    trustedRecordNames: trustedRecordNames
+                                )
+                        else {
+                            return nil
+                        }
+                        return recordingId
+                    }
+                )
+            }
+
+            let coreDataManager = appCoordinator.coreDataManager
+            let transcriptRecordingIds = recordingIdsWithRestorableChildren(
+                transcriptRecords,
+                prefix: Self.backupTranscriptRecordPrefix,
+                trustedRecordNames: trustedActiveManifest.transcripts,
+                locallyPresentIds: try coreDataManager.existingTranscriptIDs(
+                    in: Set(transcriptRecords.compactMap {
+                        decodeBackupRecordUUID(
+                            recordName: $0.recordID.recordName,
+                            prefix: Self.backupTranscriptRecordPrefix
+                        )
+                    })
+                )
+            )
+            let summaryRecordingIds = recordingIdsWithRestorableChildren(
+                summaryRecords,
+                prefix: Self.backupSummaryRecordPrefix,
+                trustedRecordNames: trustedActiveManifest.summaries,
+                locallyPresentIds: try coreDataManager.existingSummaryIDs(
+                    in: Set(summaryRecords.compactMap {
+                        decodeBackupRecordUUID(
+                            recordName: $0.recordID.recordName,
+                            prefix: Self.backupSummaryRecordPrefix
+                        )
+                    })
+                )
+            )
+            var contentlessRecordingsSkipped = 0
 
             for record in recordingRecords {
                 guard let recordingId = decodeBackupRecordUUID(
@@ -4923,6 +5120,17 @@ extension iCloudStorageManager {
                     if deletedRecordingIds.contains(recordingId) ||
                         !shouldRestoreCloudOnlyRecord(record, trustedRecordNames: trustedActiveManifest.recordings) {
                         holdBackupRecordForReview(record, recordingId: recordingId)
+                        continue
+                    }
+                    // Creating this row would only hand the next launch's orphan
+                    // cleanup something to delete again. Leave the cloud record alone.
+                    if Self.cloudRecordingHasNothingToRestore(
+                        record,
+                        recordingId: recordingId,
+                        transcriptRecordingIds: transcriptRecordingIds,
+                        summaryRecordingIds: summaryRecordingIds
+                    ) {
+                        contentlessRecordingsSkipped += 1
                         continue
                     }
                 }
@@ -4944,33 +5152,51 @@ extension iCloudStorageManager {
                 } ?? true
 
                 if applyCloudRecording {
-                    entry.recordingName = record[Self.fieldRecordingName] as? String
-                    entry.recordingDate = record[Self.fieldRecordingDate] as? Date
-                    entry.createdAt = record[Self.fieldCreatedAt] as? Date
-                    entry.lastModified = record[Self.fieldLastModified] as? Date
-                    entry.fileSize = int64Value(from: record[Self.fieldFileSize])
-                    entry.duration = doubleValue(from: record[Self.fieldDuration])
-                    entry.audioQuality = record[Self.fieldAudioQuality] as? String
-                    entry.transcriptionStatus = record[Self.fieldTranscriptionStatus] as? String
-                    entry.summaryStatus = record[Self.fieldSummaryStatus] as? String
-                    entry.transcriptId = (record[Self.fieldTranscriptId] as? String).flatMap { UUID(uuidString: $0) }
-                    entry.summaryId = (record[Self.fieldSummaryId] as? String).flatMap { UUID(uuidString: $0) }
-                    entry.locationLatitude = doubleValue(from: record[Self.fieldLocationLatitude])
-                    entry.locationLongitude = doubleValue(from: record[Self.fieldLocationLongitude])
-                    entry.locationAccuracy = doubleValue(from: record[Self.fieldLocationAccuracy])
-                    entry.locationTimestamp = record[Self.fieldLocationTimestamp] as? Date
-                    entry.locationAddress = record[Self.fieldLocationAddress] as? String
+                    entry.assignIfChanged(\.recordingName, record[Self.fieldRecordingName] as? String)
+                    entry.assignIfChanged(\.recordingDate, record[Self.fieldRecordingDate] as? Date)
+                    entry.assignIfChanged(\.createdAt, record[Self.fieldCreatedAt] as? Date)
+                    entry.assignIfChanged(\.lastModified, record[Self.fieldLastModified] as? Date)
+                    entry.assignIfChanged(\.fileSize, int64Value(from: record[Self.fieldFileSize]))
+                    entry.assignIfChanged(\.duration, doubleValue(from: record[Self.fieldDuration]))
+                    entry.assignIfChanged(\.audioQuality, record[Self.fieldAudioQuality] as? String)
+                    // A record that states no status says nothing about it. Writing
+                    // nil here cleared the status the relink below repairs to
+                    // "completed" for a linked transcript, so the two rewrote the
+                    // row against each other on every restore of an unchanged record.
+                    if let transcriptionStatus = record[Self.fieldTranscriptionStatus] as? String {
+                        entry.assignIfChanged(\.transcriptionStatus, transcriptionStatus)
+                    }
+                    if let summaryStatus = record[Self.fieldSummaryStatus] as? String {
+                        entry.assignIfChanged(\.summaryStatus, summaryStatus)
+                    }
+                    entry.assignIfChanged(\.transcriptId, (record[Self.fieldTranscriptId] as? String).flatMap { UUID(uuidString: $0) })
+                    entry.assignIfChanged(\.summaryId, (record[Self.fieldSummaryId] as? String).flatMap { UUID(uuidString: $0) })
+                    entry.assignIfChanged(\.locationLatitude, doubleValue(from: record[Self.fieldLocationLatitude]))
+                    entry.assignIfChanged(\.locationLongitude, doubleValue(from: record[Self.fieldLocationLongitude]))
+                    entry.assignIfChanged(\.locationAccuracy, doubleValue(from: record[Self.fieldLocationAccuracy]))
+                    entry.assignIfChanged(\.locationTimestamp, record[Self.fieldLocationTimestamp] as? Date)
+                    entry.assignIfChanged(\.locationAddress, record[Self.fieldLocationAddress] as? String)
                 } else {
                     // This device has the newer edit; the backup leg already declined to
                     // overwrite the cloud copy, so leave the local row untouched.
                     result.localItemsKeptAsNewer += 1
                 }
 
+                // Same rule as the asset fetch above. A record the backup leg has
+                // just saved still carries this device's own staged upload, and a
+                // tie counts as the cloud winning, so without it every pass copied
+                // audio this device already holds back over itself.
                 if applyCloudRecording,
                    includeAudioFiles,
                    let asset = record[Self.fieldAudioAsset] as? CKAsset,
                    let assetURL = asset.fileURL,
-                   fileManager.fileExists(atPath: assetURL.path) {
+                   fileManager.fileExists(atPath: assetURL.path),
+                   Self.cloudAudioNeedsDownload(
+                       localAudioByteCount: existing.flatMap {
+                           localAudioByteCount(for: $0, appCoordinator: appCoordinator, fileManager: fileManager)
+                       },
+                       cloudAudioByteCount: Self.cloudAudioByteCount(record)
+                   ) {
                     let backupFileName = (record[Self.fieldAudioFileName] as? String) ?? "\(recordingId.uuidString).m4a"
                     // Use recording ID as the filename to avoid collisions when
                     // multiple recordings share the same original basename.
@@ -4990,6 +5216,8 @@ extension iCloudStorageManager {
                             from: assetURL, to: destinationURL, fileManager: fileManager
                         )
                         entry.recordingURL = appCoordinator.coreDataManager.urlToRelativePath(destinationURL) ?? uniqueFileName
+                        // The audio is local now, so the row stands on its own.
+                        entry.hasCloudAudio = false
                         result.audioFilesRestored += 1
                     } catch {
                         result.audioFilesFailedToRestore += 1
@@ -5001,6 +5229,13 @@ extension iCloudStorageManager {
                 } else if existing == nil {
                     // Keep metadata-only records when audio backup is disabled or unavailable.
                     entry.recordingURL = nil
+                    // Mark *why* the URL is absent. Without this the row is
+                    // indistinguishable from an abandoned local orphan, so
+                    // `cleanupOrphanedRecordings` deleted it on the next launch and
+                    // restore recreated it on the one after — forever, and with the
+                    // backup signature changing each time so the sync throttle never
+                    // closed. The audio exists; this device simply has not fetched it.
+                    entry.hasCloudAudio = Self.cloudRecordingNamesAudio(record)
                 } else if applyCloudRecording,
                           deletionTargets.importedAudioRecordings.contains(recordingId),
                           !importedAudioRemovalFailures.contains(recordingId),
@@ -5023,8 +5258,16 @@ extension iCloudStorageManager {
                 recordingsById[recordingId] = entry
             }
 
+            if contentlessRecordingsSkipped > 0 {
+                AppLog.shared.iCloudSync(
+                    "Restore skipped \(contentlessRecordingsSkipped) cloud recording(s) with no audio, "
+                        + "transcript or summary; local orphan cleanup would delete them again",
+                    level: .debug
+                )
+            }
+
             var transcriptsById = [UUID: TranscriptEntry]()
-            for transcript in appCoordinator.coreDataManager.getAllTranscripts() {
+            for transcript in try appCoordinator.coreDataManager.getAllTranscripts() {
                 if let id = transcript.id {
                     transcriptsById[id] = transcript
                 }
@@ -5064,20 +5307,25 @@ extension iCloudStorageManager {
                 } ?? true
 
                 if applyCloudTranscript {
-                    entry.recordingId = recordingId
-                    entry.engine = record[Self.fieldEngine] as? String
-                    entry.createdAt = record[Self.fieldCreatedAt] as? Date
-                    entry.lastModified = record[Self.fieldLastModified] as? Date
-                    entry.processingTime = doubleValue(from: record[Self.fieldProcessingTime])
-                    entry.confidence = doubleValue(from: record[Self.fieldConfidence])
-                    entry.segments = record[Self.fieldSegments] as? String
-                    entry.speakerMappings = record[Self.fieldSpeakerMappings] as? String
+                    entry.assignIfChanged(\.recordingId, recordingId)
+                    entry.assignIfChanged(\.engine, record[Self.fieldEngine] as? String)
+                    entry.assignIfChanged(\.createdAt, record[Self.fieldCreatedAt] as? Date)
+                    entry.assignIfChanged(\.lastModified, record[Self.fieldLastModified] as? Date)
+                    entry.assignIfChanged(\.processingTime, doubleValue(from: record[Self.fieldProcessingTime]))
+                    entry.assignIfChanged(\.confidence, doubleValue(from: record[Self.fieldConfidence]))
+                    entry.assignIfChanged(\.segments, record[Self.fieldSegments] as? String)
+                    entry.assignIfChanged(\.speakerMappings, record[Self.fieldSpeakerMappings] as? String)
+                    // A record written before this field existed says nothing
+                    // about the user's choice; keep the local one.
+                    if let selectedRepresentation = record[Self.fieldSelectedRepresentation] as? String {
+                        entry.assignIfChanged(\.selectedRepresentation, selectedRepresentation)
+                    }
                 } else {
                     result.localItemsKeptAsNewer += 1
                 }
 
                 if let recordingId, let recording = recordingsById[recordingId] {
-                    entry.recording = recording
+                    entry.assignIfChanged(\.recording, recording)
 
                     // `existing` is matched on transcript id, so a cloud row with a
                     // *different* id — the other device deleted and retranscribed —
@@ -5090,10 +5338,10 @@ extension iCloudStorageManager {
                         linkedId: recording.transcriptId ?? recording.transcript?.id,
                         linkedTimestamp: recording.transcript.map(localTranscriptContentTimestamp) ?? nil
                     ) {
-                        recording.transcript = entry
-                        recording.transcriptId = transcriptId
+                        recording.assignIfChanged(\.transcript, entry)
+                        recording.assignIfChanged(\.transcriptId, transcriptId)
                         if recording.transcriptionStatus == nil || recording.transcriptionStatus?.isEmpty == true {
-                            recording.transcriptionStatus = ProcessingStatus.completed.rawValue
+                            recording.assignIfChanged(\.transcriptionStatus, ProcessingStatus.completed.rawValue)
                         }
                     } else {
                         result.localItemsKeptAsNewer += 1
@@ -5104,7 +5352,7 @@ extension iCloudStorageManager {
             }
 
             var summariesById = [UUID: SummaryEntry]()
-            for summary in appCoordinator.coreDataManager.getAllSummaries() {
+            for summary in try appCoordinator.coreDataManager.getAllSummaries() {
                 if let id = summary.id {
                     summariesById[id] = summary
                 }
@@ -5146,27 +5394,36 @@ extension iCloudStorageManager {
                 } ?? true
 
                 if applyCloudSummary {
-                    entry.recordingId = recordingId
-                    entry.transcriptId = transcriptId
-                    entry.summary = record[Self.fieldSummaryText] as? String
-                    entry.tasks = record[Self.fieldTasks] as? String
-                    entry.reminders = record[Self.fieldReminders] as? String
-                    entry.titles = record[Self.fieldTitles] as? String
-                    entry.contentType = record[Self.fieldContentType] as? String
-                    entry.aiMethod = record[Self.fieldAIMethod] as? String
-                    entry.generatedAt = record[Self.fieldGeneratedAt] as? Date
-                    entry.version = Int32(intValue(from: record[Self.fieldVersion], defaultValue: 1))
-                    entry.wordCount = Int32(intValue(from: record[Self.fieldWordCount]))
-                    entry.originalLength = Int32(intValue(from: record[Self.fieldOriginalLength]))
-                    entry.compressionRatio = doubleValue(from: record[Self.fieldCompressionRatio])
-                    entry.confidence = doubleValue(from: record[Self.fieldConfidence])
-                    entry.processingTime = doubleValue(from: record[Self.fieldProcessingTime])
+                    entry.assignIfChanged(\.recordingId, recordingId)
+                    entry.assignIfChanged(\.transcriptId, transcriptId)
+                    entry.assignIfChanged(\.summary, record[Self.fieldSummaryText] as? String)
+                    entry.assignIfChanged(\.tasks, record[Self.fieldTasks] as? String)
+                    entry.assignIfChanged(\.reminders, record[Self.fieldReminders] as? String)
+                    entry.assignIfChanged(\.titles, record[Self.fieldTitles] as? String)
+                    entry.assignIfChanged(\.contentType, record[Self.fieldContentType] as? String)
+                    entry.assignIfChanged(\.aiMethod, record[Self.fieldAIMethod] as? String)
+                    entry.assignIfChanged(
+                        \.generatedAt,
+                        Self.restoredSummaryTimestamp(
+                            cloudContentTimestamp: backupRecordContentTimestamp(
+                                record,
+                                keys: Self.summaryContentTimestampKeys
+                            ),
+                            cloudGeneratedAt: record[Self.fieldGeneratedAt] as? Date
+                        )
+                    )
+                    entry.assignIfChanged(\.version, Int32(intValue(from: record[Self.fieldVersion], defaultValue: 1)))
+                    entry.assignIfChanged(\.wordCount, Int32(intValue(from: record[Self.fieldWordCount])))
+                    entry.assignIfChanged(\.originalLength, Int32(intValue(from: record[Self.fieldOriginalLength])))
+                    entry.assignIfChanged(\.compressionRatio, doubleValue(from: record[Self.fieldCompressionRatio]))
+                    entry.assignIfChanged(\.confidence, doubleValue(from: record[Self.fieldConfidence]))
+                    entry.assignIfChanged(\.processingTime, doubleValue(from: record[Self.fieldProcessingTime]))
                 } else {
                     result.localItemsKeptAsNewer += 1
                 }
 
                 if let recordingId, let recording = recordingsById[recordingId] {
-                    entry.recording = recording
+                    entry.assignIfChanged(\.recording, recording)
 
                     // Same rule as transcripts: `existing` is matched on summary
                     // id, so a cloud row from delete-and-regenerate arrives with
@@ -5179,40 +5436,32 @@ extension iCloudStorageManager {
                         linkedId: recording.summaryId ?? recording.summary?.id,
                         linkedTimestamp: recording.summary.map(localSummaryContentTimestamp) ?? nil
                     ) {
-                        recording.summary = entry
-                        recording.summaryId = summaryId
+                        recording.assignIfChanged(\.summary, entry)
+                        recording.assignIfChanged(\.summaryId, summaryId)
                         // A linked summary is authoritative even when a stale "Not Started"
                         // cache arrives. Repair it so it cannot hide the accepted summary.
-                        recording.summaryStatus = ProcessingStatus.completed.rawValue
+                        recording.assignIfChanged(\.summaryStatus, ProcessingStatus.completed.rawValue)
                     } else {
                         result.localItemsKeptAsNewer += 1
                     }
                 }
 
                 if let transcriptId, let transcript = transcriptsById[transcriptId] {
-                    entry.transcript = transcript
+                    entry.assignIfChanged(\.transcript, transcript)
                 }
 
                 summariesById[summaryId] = entry
-            }
-
-            var restoredSettings = false
-            var restoredSensitiveSettings = false
-            if restoreSettings {
-                let settingsResult = try await restoreSettingsFromiCloud()
-                restoredSettings = settingsResult.restored
-                restoredSensitiveSettings = settingsResult.includedSensitiveSettings
             }
 
             let hasContentBackupRecords =
                 !recordingRecords.isEmpty ||
                 !transcriptRecords.isEmpty ||
                 !summaryRecords.isEmpty
-            if !hasContentBackupRecords {
+            if !hasContentBackupRecords, !hadContentBackupRecords {
                 // Try falling back to CloudKit summary-sync records.
                 // Use try? so that CloudKit errors don't replace the more
                 // helpful "run Backup Now" message below.
-                let reviewItems = (try? await scanCloudOnlyReviewItems(appCoordinator: appCoordinator)) ?? []
+                let reviewItems = try await scanCloudOnlyReviewItems(appCoordinator: appCoordinator)
                 result.itemsHeldForReview += reviewItems.count
             }
 
@@ -5221,7 +5470,8 @@ extension iCloudStorageManager {
             }
             result.itemsHeldForReview += heldReviewKeys.count
 
-            if !hasContentBackupRecords, result.itemsHeldForReview == 0, reportsEmptyCloudAsError {
+            if !hasContentBackupRecords, !hadContentBackupRecords,
+               result.itemsHeldForReview == 0, reportsEmptyCloudAsError {
                 let settingsSuffix = restoredSettings
                     ? " Settings were restored."
                     : ""
@@ -5301,7 +5551,7 @@ extension iCloudStorageManager {
         appCoordinator: AppDataCoordinator
     ) async throws -> Int {
         var restoredCount = 0
-        let existingSummaryIds = Set(appCoordinator.coreDataManager.getAllSummaries().compactMap { $0.id })
+        let existingSummaryIds = Set(try appCoordinator.coreDataManager.getAllSummaries().compactMap { $0.id })
         let deletionTargets = try await fetchDeletionTargets()
 
         for recordName in recordNames {
@@ -5396,7 +5646,8 @@ extension iCloudStorageManager {
     private func scheduleDeferredSyncRetry(
         until: Date,
         appCoordinator: AppDataCoordinator,
-        reason: CloudSyncReason
+        reason: CloudSyncReason,
+        afterLocalRemoval: Bool = false
     ) {
         guard isEnabled else { return }
         // Keep the earliest outstanding retry. Re-arming on every deferred request
@@ -5409,7 +5660,9 @@ extension iCloudStorageManager {
         deferredSyncRetryTarget = until
         let delay = max(until.timeIntervalSinceNow, 0) + deferredSyncRetryLeeway
         AppLog.shared.iCloudSync(
-            "Sync deferred by CloudKit; retrying in \(Int(delay))s",
+            afterLocalRemoval
+                ? "An item was removed during sync; retrying with current deletion intent"
+                : "Sync deferred by CloudKit; retrying in \(Int(delay))s",
             level: .debug
         )
         deferredSyncRetryTimer = Timer.scheduledTimer(
@@ -5576,7 +5829,7 @@ extension iCloudStorageManager {
             // The restore leg has just pointed every recording at the winning transcript and
             // summary, so any duplicate left behind is now safe to drop.
             recorder?.begin(.pruneDuplicates)
-            let pruned = pruneSupersededLocalDuplicates(appCoordinator: appCoordinator)
+            let pruned = try pruneSupersededLocalDuplicates(appCoordinator: appCoordinator)
             result.prunedDuplicateItems = pruned.transcripts + pruned.summaries
             recorder?.endPhase()
 
@@ -5614,6 +5867,18 @@ extension iCloudStorageManager {
             // Whatever an earlier backoff left owing has now been done.
             cancelDeferredSyncRetry()
             endRun(recorder, result: result.backupResult.wasSkippedNoChanges ? .skippedNoChanges : .succeeded)
+            return result
+        } catch is CloudSyncLocalRemovalError {
+            endRun(recorder, result: .deferred)
+            hasPendingLocalChanges = true
+            let retryAt = syncClock.now.addingTimeInterval(1)
+            result.wasDeferredUntil = retryAt
+            scheduleDeferredSyncRetry(
+                until: retryAt,
+                appCoordinator: appCoordinator,
+                reason: .userDeletion,
+                afterLocalRemoval: true
+            )
             return result
         } catch let deferral as CloudSyncDeferredError {
             // CloudKit asked this device to wait mid-run. That is not a failure and
@@ -5673,7 +5938,8 @@ extension iCloudStorageManager {
         recordingId: UUID,
         transcriptIds: [UUID],
         summaryIds: [UUID],
-        deletedAt: Date = Date()
+        deletedAt: Date = Date(),
+        pendingMutation: PendingCloudMutation? = nil
     ) async throws {
         guard isEnabled else {
             enqueueRecordingDeletionForiCloud(
@@ -5685,23 +5951,9 @@ extension iCloudStorageManager {
             return
         }
 
-        try await validateiCloudAccountAvailability()
-
-        try await saveDeletionMarker(
-            kind: .recording,
-            id: recordingId,
-            recordingId: nil,
-            deletedAt: deletedAt
-        )
-
-        let deletedCloudRecords = try await deleteCloudContentRecords(
-            recordingId: recordingId,
-            transcriptIds: transcriptIds,
-            summaryIds: summaryIds
-        )
-        UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
-        acknowledgePendingCloudMutation(
-            PendingCloudMutation(
+        let acknowledgementMutation = try acknowledgementSnapshot(
+            pendingMutation: pendingMutation,
+            fallback: PendingCloudMutation(
                 kind: .recordingDeletion,
                 targetId: recordingId,
                 transcriptIds: transcriptIds,
@@ -5709,6 +5961,22 @@ extension iCloudStorageManager {
                 requestedAt: deletedAt
             )
         )
+        try await validateiCloudAccountAvailability()
+
+        try await saveDeletionMarker(
+            kind: .recording,
+            id: recordingId,
+            recordingId: nil,
+            deletedAt: acknowledgementMutation.requestedAt
+        )
+
+        let deletedCloudRecords = try await deleteCloudContentRecords(
+            recordingId: recordingId,
+            transcriptIds: acknowledgementMutation.transcriptIds,
+            summaryIds: acknowledgementMutation.summaryIds
+        )
+        UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
+        try acknowledgePendingCloudMutation(acknowledgementMutation)
         await MainActor.run {
             self.lastMaintenanceMessage = "Deleted item removed from iCloud sync records."
         }
@@ -5718,7 +5986,8 @@ extension iCloudStorageManager {
     func markTranscriptDeletedIniCloud(
         transcriptId: UUID,
         recordingId: UUID? = nil,
-        deletedAt: Date = Date()
+        deletedAt: Date = Date(),
+        pendingMutation: PendingCloudMutation? = nil
     ) async throws {
         guard isEnabled else {
             enqueueTranscriptRemovalFromiCloud(
@@ -5729,25 +5998,27 @@ extension iCloudStorageManager {
             return
         }
 
-        try await validateiCloudAccountAvailability()
-        try await saveDeletionMarker(
-            kind: .transcript,
-            id: transcriptId,
-            recordingId: recordingId,
-            deletedAt: deletedAt
-        )
-        let deletedCloudRecords = try await deleteTranscriptContentRecords(
-            transcriptId: transcriptId
-        )
-        UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
-        acknowledgePendingCloudMutation(
-            PendingCloudMutation(
+        let acknowledgementMutation = try acknowledgementSnapshot(
+            pendingMutation: pendingMutation,
+            fallback: PendingCloudMutation(
                 kind: .transcriptRemoval,
                 targetId: transcriptId,
                 recordingId: recordingId,
                 requestedAt: deletedAt
             )
         )
+        try await validateiCloudAccountAvailability()
+        try await saveDeletionMarker(
+            kind: .transcript,
+            id: transcriptId,
+            recordingId: acknowledgementMutation.recordingId,
+            deletedAt: acknowledgementMutation.requestedAt
+        )
+        let deletedCloudRecords = try await deleteTranscriptContentRecords(
+            transcriptId: transcriptId
+        )
+        UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
+        try acknowledgePendingCloudMutation(acknowledgementMutation)
         await MainActor.run {
             self.lastMaintenanceMessage = "Deleted transcript removed from iCloud sync records."
         }
@@ -5760,7 +6031,8 @@ extension iCloudStorageManager {
     func markSummaryDeletedIniCloud(
         summaryId: UUID,
         recordingId: UUID? = nil,
-        deletedAt: Date = Date()
+        deletedAt: Date = Date(),
+        pendingMutation: PendingCloudMutation? = nil
     ) async throws {
         guard isEnabled else {
             enqueueSummaryRemovalFromiCloud(
@@ -5771,25 +6043,27 @@ extension iCloudStorageManager {
             return
         }
 
-        try await validateiCloudAccountAvailability()
-        try await saveDeletionMarker(
-            kind: .summary,
-            id: summaryId,
-            recordingId: recordingId,
-            deletedAt: deletedAt
-        )
-        let deletedCloudRecords = try await deleteSummaryContentRecords(
-            summaryIds: [summaryId]
-        )
-        UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
-        acknowledgePendingCloudMutation(
-            PendingCloudMutation(
+        let acknowledgementMutation = try acknowledgementSnapshot(
+            pendingMutation: pendingMutation,
+            fallback: PendingCloudMutation(
                 kind: .summaryRemoval,
                 targetId: summaryId,
                 recordingId: recordingId,
                 requestedAt: deletedAt
             )
         )
+        try await validateiCloudAccountAvailability()
+        try await saveDeletionMarker(
+            kind: .summary,
+            id: summaryId,
+            recordingId: acknowledgementMutation.recordingId,
+            deletedAt: acknowledgementMutation.requestedAt
+        )
+        let deletedCloudRecords = try await deleteSummaryContentRecords(
+            summaryIds: [summaryId]
+        )
+        UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
+        try acknowledgePendingCloudMutation(acknowledgementMutation)
         await MainActor.run {
             self.lastMaintenanceMessage = "Deleted summary removed from iCloud sync records."
         }
@@ -5805,7 +6079,8 @@ extension iCloudStorageManager {
 
     func removeContentFromiCloud(
         recordingId: UUID,
-        appCoordinator: AppDataCoordinator
+        appCoordinator: AppDataCoordinator,
+        pendingMutation: PendingCloudMutation? = nil
     ) async throws {
         guard isEnabled else {
             enqueueLocalOnlyCloudRemoval(recordingId: recordingId)
@@ -5814,16 +6089,21 @@ extension iCloudStorageManager {
 
         try await validateiCloudAccountAvailability()
 
-        let transcripts = appCoordinator.coreDataManager.getAllTranscripts().filter {
+        let transcripts = try appCoordinator.coreDataManager.getAllTranscripts().filter {
             $0.recordingId == recordingId
         }
-        let summaries = appCoordinator.coreDataManager.getAllSummaries().filter {
+        let summaries = try appCoordinator.coreDataManager.getAllSummaries().filter {
             ($0.recordingId ?? $0.recording?.id) == recordingId
         }
 
-        let pendingMutation = pendingCloudMutations().first {
-            $0.kind == .localOnlyRemoval && $0.targetId == recordingId
-        }
+        let acknowledgementMutation = try acknowledgementSnapshot(
+            pendingMutation: pendingMutation,
+            fallback: PendingCloudMutation(
+                kind: .localOnlyRemoval,
+                targetId: recordingId,
+                requestedAt: Date()
+            )
+        )
         let deletedCloudRecords = try await deleteCloudContentRecords(
             recordingId: recordingId,
             transcriptIds: transcripts.compactMap(\.id),
@@ -5831,13 +6111,7 @@ extension iCloudStorageManager {
         )
 
         UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
-        acknowledgePendingCloudMutation(
-            pendingMutation ?? PendingCloudMutation(
-                kind: .localOnlyRemoval,
-                targetId: recordingId,
-                requestedAt: Date()
-            )
-        )
+        try acknowledgePendingCloudMutation(acknowledgementMutation)
         AppLog.shared.iCloudSync("Removed \(deletedCloudRecords) iCloud records for local-only recording \(recordingId.uuidString)", level: .debug)
     }
 
@@ -5914,11 +6188,73 @@ extension iCloudStorageManager {
         }
     }
 
+    private func validatePendingRemovals(against snapshot: [PendingCloudMutation]) throws {
+        let current = try readPendingCloudMutations()
+        guard current.allSatisfy({ mutation in
+            snapshot.contains { $0.matchesAcknowledgement(for: mutation) }
+        }) else {
+            UserDefaults.standard.removeObject(forKey: Self.backupStateSignatureKey)
+            throw CloudSyncLocalRemovalError()
+        }
+    }
+
+    private func deletionTargetsIncludingPendingMutations(
+        _ existing: CloudDeletionTargets
+    ) throws -> CloudDeletionTargets {
+        var targets = existing
+        for mutation in try readPendingCloudMutations() {
+            switch mutation.kind {
+            case .recordingDeletion:
+                targets.recordings.insert(mutation.targetId)
+                targets.transcripts.formUnion(mutation.transcriptIds)
+                targets.summaries.formUnion(mutation.summaryIds)
+            case .transcriptRemoval:
+                targets.transcripts.insert(mutation.targetId)
+            case .summaryRemoval:
+                targets.summaries.insert(mutation.targetId)
+            case .importedAudioRemoval:
+                targets.importedAudioRecordings.insert(mutation.targetId)
+            case .localOnlyRemoval:
+                // A Keep on This Device action must also beat a stale restore.
+                targets.recordings.insert(mutation.targetId)
+            }
+        }
+        return targets
+    }
+
+    private func removingImportedAudio(
+        from records: [CKRecord],
+        targets: CloudDeletionTargets
+    ) -> [CKRecord] {
+        records.map { record in
+            guard let recordingId = decodeBackupRecordUUID(
+                recordName: record.recordID.recordName,
+                prefix: Self.backupRecordingRecordPrefix
+            ), targets.importedAudioRecordings.contains(recordingId) else { return record }
+            var changed = false
+            clearImportedAudioFields(on: record, changed: &changed)
+            return record
+        }
+    }
+
+    /// Reads the outbox for a cloud decision. Migration and fetch failures remain
+    /// throwing here; the forgiving wrapper below is only for status/UI queries.
+    private func readPendingCloudMutations() throws -> [PendingCloudMutation] {
+        if PendingCloudMutationStore.hasLegacyQueues() {
+            _ = PendingCloudMutationStore.migrateLegacyQueuesIfNeeded(in: pendingMutationContext)
+            guard !PendingCloudMutationStore.hasLegacyQueues() else {
+                throw PendingCloudMutationReadError.legacyMigrationFailed
+            }
+        }
+        guard let context = outboxContext else {
+            throw PendingCloudMutationReadError.storeUnavailable
+        }
+        return try PendingCloudMutationStore.fetchAll(in: context)
+    }
+
     private func pendingCloudMutations() -> [PendingCloudMutation] {
-        _ = PendingCloudMutationStore.migrateLegacyQueuesIfNeeded(in: pendingMutationContext)
-        guard let context = outboxContext else { return [] }
         do {
-            return try PendingCloudMutationStore.fetchAll(in: context)
+            return try readPendingCloudMutations()
         } catch {
             AppLog.shared.iCloudSync(
                 "Could not read pending iCloud mutation outbox: \(error)",
@@ -5933,7 +6269,14 @@ extension iCloudStorageManager {
     /// previews deliberately use an isolated in-memory store. Any rows queued on
     /// the manager's previous context are copied first so changing the binding
     /// cannot strand an already-durable mutation.
-    func bindPendingMutationContext(to context: NSManagedObjectContext) {
+    func bindPendingMutationContext(to context: NSManagedObjectContext) throws {
+        guard context.persistentStoreCoordinator != nil else {
+            throw PendingCloudMutationReadError.storeUnavailable
+        }
+        _ = PendingCloudMutationStore.migrateLegacyQueuesIfNeeded(in: context)
+        guard !PendingCloudMutationStore.hasLegacyQueues() else {
+            throw PendingCloudMutationReadError.legacyMigrationFailed
+        }
         guard pendingMutationContext !== context else {
             _ = PendingCloudMutationStore.migrateLegacyQueuesIfNeeded(in: context)
             return
@@ -5952,7 +6295,16 @@ extension iCloudStorageManager {
         }
 
         let previousOutboxContext = outboxContext
-        let previousMutations = pendingCloudMutations()
+        let previousMutations: [PendingCloudMutation]
+        do {
+            previousMutations = try readPendingCloudMutations()
+        } catch {
+            AppLog.shared.iCloudSync(
+                "Could not move pending iCloud mutations because the source outbox could not be read: \(error)",
+                level: .error
+            )
+            throw error
+        }
 
         // Both sides are outbox-only contexts, so neither the copy nor its rollback
         // can touch a caller's unsaved work — no unrelated-changes guard is needed,
@@ -5962,15 +6314,22 @@ extension iCloudStorageManager {
                 "Could not move pending iCloud mutations: the destination has no persistent store coordinator",
                 level: .error
             )
-            return
+            throw PendingCloudMutationReadError.storeUnavailable
         }
 
         if !previousMutations.isEmpty {
             do {
                 for mutation in previousMutations {
-                    try PendingCloudMutationStore.enqueue(mutation, in: destination)
+                    try PendingCloudMutationStore.enqueue(
+                        mutation,
+                        in: destination,
+                        preservingAcknowledgementID: true
+                    )
                 }
                 if destination.hasChanges {
+                    #if DEBUG
+                    if let failure = pendingMutationSaveFailureForTesting { throw failure }
+                    #endif
                     try destination.save()
                 }
             } catch {
@@ -5979,7 +6338,7 @@ extension iCloudStorageManager {
                     "Could not move pending iCloud mutations to the active Core Data store: \(error)",
                     level: .error
                 )
-                return
+                throw error
             }
         }
 
@@ -6037,6 +6396,11 @@ extension iCloudStorageManager {
         do {
             try body(context)
             if context.hasChanges {
+                #if DEBUG
+                if let injectedFailure = pendingMutationSaveFailureForTesting {
+                    throw injectedFailure
+                }
+                #endif
                 try context.save()
             }
             return true
@@ -6066,9 +6430,31 @@ extension iCloudStorageManager {
         )
     }
 
-    private func acknowledgePendingCloudMutation(_ mutation: PendingCloudMutation) {
-        applyPendingCloudMutationChanges("acknowledge pending iCloud mutation") { context in
+    private func acknowledgementSnapshot(
+        pendingMutation: PendingCloudMutation?,
+        fallback: PendingCloudMutation
+    ) throws -> PendingCloudMutation {
+        if let pendingMutation {
+            guard pendingMutation.kind == fallback.kind, pendingMutation.targetId == fallback.targetId else {
+                throw PendingCloudMutationReadError.mutationIdentityMismatch
+            }
+            return pendingMutation
+        }
+        return try readPendingCloudMutations().first {
+            $0.kind == fallback.kind && $0.targetId == fallback.targetId
+        } ?? fallback
+    }
+
+    private func acknowledgePendingCloudMutation(_ mutation: PendingCloudMutation?) throws {
+        guard let mutation else { return }
+        let acknowledged = applyPendingCloudMutationChanges("acknowledge pending iCloud mutation") { context in
             _ = try PendingCloudMutationStore.removeIfUnchanged(mutation, from: context)
+        }
+        guard acknowledged else {
+            // CloudKit may already have accepted the operation. The row remains in
+            // the durable outbox and must be retried after the local store recovers;
+            // swallowing this result falsely turns cloud success into completion.
+            throw PendingCloudMutationAcknowledgementError.persistenceFailed
         }
     }
 
@@ -6239,12 +6625,16 @@ extension iCloudStorageManager {
     /// can be an ordinary device condition, while this queue is an intentional
     /// destructive action that must survive an offline period.
     private func markImportedAudioRemovedInCloud(
-        _ pendingRemoval: PendingImportedAudioRemoval
+        _ pendingRemoval: PendingImportedAudioRemoval,
+        pendingMutation: PendingCloudMutation? = nil
     ) async throws {
-        let mutation = PendingCloudMutation(
-            kind: .importedAudioRemoval,
-            targetId: pendingRemoval.recordingId,
-            requestedAt: pendingRemoval.requestedAt
+        let acknowledgementMutation = try acknowledgementSnapshot(
+            pendingMutation: pendingMutation,
+            fallback: PendingCloudMutation(
+                kind: .importedAudioRemoval,
+                targetId: pendingRemoval.recordingId,
+                requestedAt: pendingRemoval.requestedAt
+            )
         )
         let recordID = CKRecord.ID(
             recordName: makeBackupRecordName(
@@ -6263,7 +6653,7 @@ extension iCloudStorageManager {
             kind: .importedAudio,
             id: pendingRemoval.recordingId,
             recordingId: nil,
-            deletedAt: pendingRemoval.requestedAt
+            deletedAt: acknowledgementMutation.requestedAt
         )
 
         let fetchOutcome = try await cloudExecutor.fetch([recordID])
@@ -6273,7 +6663,7 @@ extension iCloudStorageManager {
         guard let record = fetchOutcome.records[recordID] else {
             // The recording was already removed from CloudKit. There is no asset
             // left for this intent to clear, so the durable work is complete.
-            acknowledgePendingCloudMutation(mutation)
+            try acknowledgePendingCloudMutation(acknowledgementMutation)
             return
         }
 
@@ -6318,7 +6708,7 @@ extension iCloudStorageManager {
         markBackupRecordActive(record, changed: &changed)
 
         guard changed else {
-            acknowledgePendingCloudMutation(mutation)
+            try acknowledgePendingCloudMutation(acknowledgementMutation)
             return
         }
 
@@ -6330,7 +6720,7 @@ extension iCloudStorageManager {
             throw CloudSyncUnsettledRecordsError(recordCount: 1)
         }
 
-        acknowledgePendingCloudMutation(mutation)
+        try acknowledgePendingCloudMutation(acknowledgementMutation)
         AppLog.shared.iCloudSync(
             "Recorded imported audio removal for \(pendingRemoval.recordingId.uuidString)",
             level: .debug
@@ -6363,7 +6753,7 @@ extension iCloudStorageManager {
 
     @discardableResult
     func flushPendingiCloudMutations(appCoordinator: AppDataCoordinator) async throws -> (deletions: Int, localOnlyRemovals: Int, summaryRemovals: Int) {
-        bindPendingMutationContext(to: appCoordinator.coreDataManager.managedObjectContext)
+        try bindPendingMutationContext(to: appCoordinator.coreDataManager.managedObjectContext)
         guard isEnabled else {
             return (0, 0, 0)
         }
@@ -6374,16 +6764,18 @@ extension iCloudStorageManager {
         var flushedTranscriptRemovals = 0
         var flushedImportedAudioRemovals = 0
 
-        // Snapshot once. Each operation acknowledges the exact payload it sent;
-        // a later enqueue for the same target therefore remains for the next run.
-        for mutation in pendingCloudMutations() {
+        // Snapshot once. Each operation acknowledges the exact payload and local
+        // fence it sent; a later enqueue for the same target therefore remains for
+        // the next run. A failed outbox read throws before any CloudKit mutation.
+        for mutation in try readPendingCloudMutations() {
             switch mutation.kind {
             case .recordingDeletion:
                 try await markRecordingDeletedIniCloud(
                     recordingId: mutation.targetId,
                     transcriptIds: mutation.transcriptIds,
                     summaryIds: mutation.summaryIds,
-                    deletedAt: mutation.requestedAt
+                    deletedAt: mutation.requestedAt,
+                    pendingMutation: mutation
                 )
                 flushedDeletions += 1
 
@@ -6391,7 +6783,8 @@ extension iCloudStorageManager {
                 try await markTranscriptDeletedIniCloud(
                     transcriptId: mutation.targetId,
                     recordingId: mutation.recordingId,
-                    deletedAt: mutation.requestedAt
+                    deletedAt: mutation.requestedAt,
+                    pendingMutation: mutation
                 )
                 flushedTranscriptRemovals += 1
 
@@ -6399,23 +6792,25 @@ extension iCloudStorageManager {
                 try await markSummaryDeletedIniCloud(
                     summaryId: mutation.targetId,
                     recordingId: mutation.recordingId,
-                    deletedAt: mutation.requestedAt
+                    deletedAt: mutation.requestedAt,
+                    pendingMutation: mutation
                 )
                 flushedSummaryRemovals += 1
 
             case .localOnlyRemoval:
-                guard let recording = appCoordinator.coreDataManager.getRecording(id: mutation.targetId) else {
-                    acknowledgePendingCloudMutation(mutation)
+                guard let recording = try appCoordinator.coreDataManager.fetchRecording(id: mutation.targetId) else {
+                    try acknowledgePendingCloudMutation(mutation)
                     continue
                 }
                 guard recording.isCloudSyncDisabled else {
-                    acknowledgePendingCloudMutation(mutation)
+                    try acknowledgePendingCloudMutation(mutation)
                     continue
                 }
 
                 try await removeContentFromiCloud(
                     recordingId: mutation.targetId,
-                    appCoordinator: appCoordinator
+                    appCoordinator: appCoordinator,
+                    pendingMutation: mutation
                 )
                 flushedLocalOnlyRemovals += 1
 
@@ -6424,7 +6819,8 @@ extension iCloudStorageManager {
                     PendingImportedAudioRemoval(
                         recordingId: mutation.targetId,
                         requestedAt: mutation.requestedAt
-                    )
+                    ),
+                    pendingMutation: mutation
                 )
                 flushedImportedAudioRemovals += 1
             }
@@ -6522,7 +6918,15 @@ extension iCloudStorageManager {
 
         let deletionRecords = try await fetchBackupRecords(
             recordType: Self.backupDeletionRecordType)
-        guard !deletionRecords.isEmpty else { return (DeletionMarkerApplication(), CloudDeletionTargets()) }
+        guard !deletionRecords.isEmpty else {
+            // No marker is in the cloud, so none this device issued is still
+            // live. Forgetting them here matters: a marker retired or withdrawn
+            // elsewhere while this device was away would otherwise stay "issued",
+            // and the next delete of the same item — same record name — would be
+            // filtered as a replay instead of issued explicitly.
+            Self.saveIssuedDeletionMarkerIdentities([])
+            return (DeletionMarkerApplication(), CloudDeletionTargets())
+        }
 
         /// A marker that survived the withdrawal check, kept alongside the record it
         /// came from so the marker itself can be retired once it has done its job.
@@ -6546,7 +6950,7 @@ extension iCloudStorageManager {
                 continue
             }
 
-            if shouldWithdrawDeletionMarker(for: target, appCoordinator: appCoordinator) {
+            if try shouldWithdrawDeletionMarker(for: target, appCoordinator: appCoordinator) {
                 // The later edit wins, and because the marker goes before this
                 // reconcile's backup leg runs, the surviving item uploads again for
                 // every device.
@@ -6585,12 +6989,27 @@ extension iCloudStorageManager {
         // the legacy summary records are read once for the whole set. Reading them
         // inside the loop is what made this phase fetch ten thousand records for a
         // hundred and fifty live ones, and spend six minutes doing it.
+        // Markers this device has already issued once. A replay is filtered against
+        // the manifest instead of re-sending its deletes as explicit ids. A marker
+        // is identified by its name *and* its deletion time: names are derived from
+        // the target id, so a later delete of the same item reuses the name, and it
+        // must be a first application again.
+        let issuedMarkerIdentities = Self.loadIssuedDeletionMarkerIdentities()
+        func identity(_ marker: ApplicableMarker) -> String {
+            Self.deletionMarkerIdentity(recordName: marker.recordID.recordName, deletedAt: marker.deletedAt)
+        }
+        func isFirstApplication(_ marker: ApplicableMarker) -> Bool {
+            !issuedMarkerIdentities.contains(identity(marker))
+        }
+
         var workspace: CloudDeletionWorkspace?
         if !applicableMarkers.isEmpty {
             // Only a recording or a transcript can still be referenced by a legacy
             // summary record; a summary's own legacy record is named after the
             // summary and needs no scan to find. An imported-audio marker only
             // removes a field and must not trigger the expensive legacy scan.
+            // Replays scan too: an older client can still create a legacy record
+            // after this device's first pass, and the absence memo keeps it cheap.
             let needsLegacyRecords = applicableMarkers.contains { marker in
                 switch marker.target.kind {
                 case .recording, .transcript:
@@ -6602,12 +7021,19 @@ extension iCloudStorageManager {
             workspace = try await makeDeletionWorkspace(needsLegacySummaryRecords: needsLegacyRecords)
         }
 
+        let localPresence = try makeLocalDeletionTargetPresence(
+            for: applicableMarkers.map(\.target),
+            appCoordinator: appCoordinator
+        )
+
         if let workspace {
             for marker in applicableMarkers {
-                applyDeletionMarker(
+                try applyDeletionMarker(
                     marker.target,
+                    isFirstApplication: isFirstApplication(marker),
                     appCoordinator: appCoordinator,
                     workspace: workspace,
+                    localPresence: localPresence,
                     plan: &plan,
                     application: &application
                 )
@@ -6621,18 +7047,41 @@ extension iCloudStorageManager {
         // replayed on every sync and this phase grew without bound. Past the
         // retention window, with the target already gone from this device, replaying
         // a marker buys nothing.
-        for marker in applicableMarkers {
-            guard let deletedAt = marker.deletedAt,
-                  syncClock.now.timeIntervalSince(deletedAt) > Self.deletionMarkerRetentionInterval,
-                  !deletionTargetExistsLocally(marker.target, appCoordinator: appCoordinator) else {
-                continue
+        //
+        // Presence is re-read for the aged candidates only. `localPresence` is the
+        // state from *before* the apply pass, so a marker whose target this very
+        // pass deleted would still look present and miss its retirement — and with
+        // the throttle advanced by the completed run, it could then sit unretired
+        // for a maintenance interval, replaying on every other device. Re-reading
+        // is three fetches, and only when something is actually old enough to go.
+        let agedMarkers = applicableMarkers.filter { marker in
+            guard let deletedAt = marker.deletedAt else { return false }
+            return syncClock.now.timeIntervalSince(deletedAt) > Self.deletionMarkerRetentionInterval
+        }
+        if !agedMarkers.isEmpty {
+            let presenceAfterApplying = try makeLocalDeletionTargetPresence(
+                for: agedMarkers.map(\.target),
+                appCoordinator: appCoordinator
+            )
+            for marker in agedMarkers where !presenceAfterApplying.holds(marker.target) {
+                plan.expiredMarkerIDsToRetire.insert(marker.recordID)
             }
-            plan.expiredMarkerIDsToRetire.insert(marker.recordID)
         }
 
         let commit = try await commitDeletionPlan(plan, workspace: workspace)
         application.deletedCloudRecords = commit.removedRecords
         application.clearedCloudReferences = commit.clearedReferences
+        // Only after the whole plan committed: a failed run must issue its markers
+        // explicitly again. Pruning to the markers still in the cloud forgets the
+        // retired and withdrawn ones, so the set never outgrows the marker list.
+        Self.saveIssuedDeletionMarkerIdentities(
+            Self.issuedDeletionMarkerIdentitiesAfterCommit(
+                applicableMarkerIdentities: applicableMarkers.map(identity),
+                retiredMarkerIdentities: applicableMarkers
+                    .filter { plan.expiredMarkerIDsToRetire.contains($0.recordID) }
+                    .map(identity)
+            )
+        )
 
         if application.didChangeAnything {
             let deletedLocalCount = application.deletedLocalItems
@@ -6675,10 +7124,10 @@ extension iCloudStorageManager {
     private func shouldWithdrawDeletionMarker(
         for target: CloudDeletionTarget,
         appCoordinator: AppDataCoordinator
-    ) -> Bool {
+    ) throws -> Bool {
         switch target.kind {
         case .recording:
-            guard let recording = appCoordinator.coreDataManager.getRecording(id: target.id),
+            guard let recording = try appCoordinator.coreDataManager.fetchRecording(id: target.id),
                   recording.isCloudSyncDisabled == false else {
                 return false
             }
@@ -6687,8 +7136,8 @@ extension iCloudStorageManager {
                 deletedAt: target.deletedAt
             )
         case .transcript:
-            guard let transcript = appCoordinator.coreDataManager.getTranscript(id: target.id),
-                  parentRecording(of: transcript, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
+            guard let transcript = try appCoordinator.coreDataManager.fetchTranscript(id: target.id),
+                  try parentRecording(of: transcript, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
                 return false
             }
             return Self.shouldReviveLocallyModifiedItem(
@@ -6696,8 +7145,8 @@ extension iCloudStorageManager {
                 deletedAt: target.deletedAt
             )
         case .summary:
-            guard let summary = appCoordinator.coreDataManager.getSummary(id: target.id),
-                  parentRecording(of: summary, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
+            guard let summary = try appCoordinator.coreDataManager.fetchSummary(id: target.id),
+                  try parentRecording(of: summary, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
                 return false
             }
             return Self.shouldReviveLocallyModifiedItem(
@@ -6729,22 +7178,31 @@ extension iCloudStorageManager {
     /// every marker together, by `commitDeletionPlan`.
     private func applyDeletionMarker(
         _ target: CloudDeletionTarget,
+        isFirstApplication: Bool,
         appCoordinator: AppDataCoordinator,
         workspace: CloudDeletionWorkspace,
+        localPresence: LocalDeletionTargetPresence,
         plan: inout CloudDeletionPlan,
         application: inout DeletionMarkerApplication
-    ) {
+    ) throws {
+        // The cloud half of the plan is recorded for every marker; only a target
+        // this device still holds is worth a row fetch. A replayed marker whose
+        // target went away weeks ago is the common case, and it used to pay one
+        // anyway.
+        let holdsTargetLocally = localPresence.holds(target)
         switch target.kind {
         case .recording:
             planRecordingContentDeletion(
                 recordingId: target.id,
                 transcriptIds: [],
                 summaryIds: [],
+                isExplicit: isFirstApplication,
                 workspace: workspace,
                 into: &plan
             )
 
-            guard let recording = appCoordinator.coreDataManager.getRecording(id: target.id),
+            guard holdsTargetLocally,
+                  let recording = try appCoordinator.coreDataManager.fetchRecording(id: target.id),
                   recording.isCloudSyncDisabled == false else {
                 return
             }
@@ -6759,17 +7217,15 @@ extension iCloudStorageManager {
             } catch CoreDataDeletionError.recordingNotFound {
                 // Already gone locally — the marker has nothing left to apply.
             } catch {
-                AppLog.shared.iCloudSync(
-                    "Failed to apply iCloud recording deletion locally for \(target.id.uuidString): \(error)",
-                    level: .error
-                )
+                throw error
             }
 
         case .transcript:
-            planTranscriptContentDeletion(transcriptId: target.id, into: &plan)
+            planTranscriptContentDeletion(transcriptId: target.id, isExplicit: isFirstApplication, into: &plan)
 
-            guard let transcript = appCoordinator.coreDataManager.getTranscript(id: target.id),
-                  parentRecording(of: transcript, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
+            guard holdsTargetLocally,
+                  let transcript = try appCoordinator.coreDataManager.fetchTranscript(id: target.id),
+                  try parentRecording(of: transcript, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
                 return
             }
             do {
@@ -6780,20 +7236,18 @@ extension iCloudStorageManager {
                     enqueueCloudDeletion: false
                 )
             } catch {
-                AppLog.shared.iCloudSync(
-                    "Failed to apply iCloud transcript deletion locally for \(target.id.uuidString): \(error)",
-                    level: .error
-                )
+                throw error
             }
-            if appCoordinator.coreDataManager.getTranscript(id: target.id) == nil {
+            if try appCoordinator.coreDataManager.fetchTranscript(id: target.id) == nil {
                 application.deletedLocalItems += 1
             }
 
         case .summary:
-            planSummaryContentDeletion(summaryIds: [target.id], into: &plan)
+            planSummaryContentDeletion(summaryIds: [target.id], isExplicit: isFirstApplication, into: &plan)
 
-            guard let summary = appCoordinator.coreDataManager.getSummary(id: target.id),
-                  parentRecording(of: summary, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
+            guard holdsTargetLocally,
+                  let summary = try appCoordinator.coreDataManager.fetchSummary(id: target.id),
+                  try parentRecording(of: summary, appCoordinator: appCoordinator)?.isCloudSyncDisabled != true else {
                 return
             }
             do {
@@ -6805,12 +7259,9 @@ extension iCloudStorageManager {
                     enqueueCloudDeletion: false
                 )
             } catch {
-                AppLog.shared.iCloudSync(
-                    "Failed to apply iCloud summary deletion locally for \(target.id.uuidString): \(error)",
-                    level: .error
-                )
+                throw error
             }
-            if appCoordinator.coreDataManager.getSummary(id: target.id) == nil {
+            if try appCoordinator.coreDataManager.fetchSummary(id: target.id) == nil {
                 application.deletedLocalItems += 1
             }
 
@@ -6821,7 +7272,7 @@ extension iCloudStorageManager {
             // marker exists purely so the *other* devices drop their copy — the half
             // that was missing, and the reason a deleted placeholder was uploaded
             // again on the next pass and restored on the device that deleted it.
-            guard let recording = appCoordinator.coreDataManager.getRecording(id: target.id),
+            guard let recording = try appCoordinator.coreDataManager.fetchRecording(id: target.id),
                   recording.isCloudSyncDisabled == false else {
                 return
             }
@@ -6845,39 +7296,88 @@ extension iCloudStorageManager {
         }
     }
 
-    private func deletionTargetExistsLocally(
-        _ target: CloudDeletionTarget,
-        appCoordinator: AppDataCoordinator
-    ) -> Bool {
-        switch target.kind {
-        case .recording:
-            return appCoordinator.coreDataManager.getRecording(id: target.id) != nil
-        case .transcript:
-            return appCoordinator.coreDataManager.getTranscript(id: target.id) != nil
-        case .summary:
-            return appCoordinator.coreDataManager.getSummary(id: target.id) != nil
-        case .importedAudio:
-            // The marker's target is the audio link, not the row: it has done its
-            // job here once the recording no longer points at a file, and only then
-            // is it eligible to be retired.
-            return appCoordinator.coreDataManager.getRecording(id: target.id)?.recordingURL != nil
+    /// Which of a marker set's targets this device still holds, read in three
+    /// fetches rather than two per marker.
+    ///
+    /// A marker replays on every sync until its retention window closes, so the
+    /// common case by far is a target that went away weeks ago. Both the apply pass
+    /// and the retirement pass asked Core Data about each one individually, on the
+    /// main-actor view context, every run — the same per-tombstone shape that was
+    /// already fixed on the cloud side of this phase and never on the local side.
+    struct LocalDeletionTargetPresence {
+        var recordings: Set<UUID> = []
+        var transcripts: Set<UUID> = []
+        var summaries: Set<UUID> = []
+        /// Recordings that still point at an audio file. Only `.importedAudio`
+        /// markers read this, and they care about the link, not the row.
+        var recordingsWithAudio: Set<UUID> = []
+
+        func holds(_ target: CloudDeletionTarget) -> Bool {
+            switch target.kind {
+            case .recording: return recordings.contains(target.id)
+            case .transcript: return transcripts.contains(target.id)
+            case .summary: return summaries.contains(target.id)
+            case .importedAudio: return recordingsWithAudio.contains(target.id)
+            }
         }
+    }
+
+    private func makeLocalDeletionTargetPresence(
+        for targets: [CloudDeletionTarget],
+        appCoordinator: AppDataCoordinator
+    ) throws -> LocalDeletionTargetPresence {
+        var presence = LocalDeletionTargetPresence()
+        guard !targets.isEmpty else { return presence }
+
+        let coreDataManager = appCoordinator.coreDataManager
+        var recordingIds = Set<UUID>()
+        var transcriptIds = Set<UUID>()
+        var summaryIds = Set<UUID>()
+        for target in targets {
+            switch target.kind {
+            case .recording, .importedAudio: recordingIds.insert(target.id)
+            case .transcript: transcriptIds.insert(target.id)
+            case .summary: summaryIds.insert(target.id)
+            }
+        }
+
+        presence.recordings = try coreDataManager.existingRecordingIDs(in: recordingIds)
+        presence.transcripts = try coreDataManager.existingTranscriptIDs(in: transcriptIds)
+        presence.summaries = try coreDataManager.existingSummaryIDs(in: summaryIds)
+
+        // Only the handful that both exist and are named by an `.importedAudio`
+        // marker need the row itself, to read `recordingURL`.
+        let importedAudioIds = Set(
+            targets.filter { $0.kind == .importedAudio }.map(\.id)
+        ).intersection(presence.recordings)
+        for recordingId in importedAudioIds {
+            if try coreDataManager.fetchRecording(id: recordingId)?.recordingURL != nil {
+                presence.recordingsWithAudio.insert(recordingId)
+            }
+        }
+        return presence
     }
 
     private func parentRecording(
         of transcript: TranscriptEntry,
         appCoordinator: AppDataCoordinator
-    ) -> RecordingEntry? {
-        transcript.recording
-            ?? transcript.recordingId.flatMap { appCoordinator.coreDataManager.getRecording(id: $0) }
+    ) throws -> RecordingEntry? {
+        if let recording = transcript.recording {
+            return recording
+        }
+        guard let recordingId = transcript.recordingId else { return nil }
+        return try appCoordinator.coreDataManager.fetchRecording(id: recordingId)
     }
 
     private func parentRecording(
         of summary: SummaryEntry,
         appCoordinator: AppDataCoordinator
-    ) -> RecordingEntry? {
-        summary.recording
-            ?? summary.recordingId.flatMap { appCoordinator.coreDataManager.getRecording(id: $0) }
+    ) throws -> RecordingEntry? {
+        if let recording = summary.recording {
+            return recording
+        }
+        guard let recordingId = summary.recordingId else { return nil }
+        return try appCoordinator.coreDataManager.fetchRecording(id: recordingId)
     }
 
     private func fetchDeletionTargets() async throws -> CloudDeletionTargets {
@@ -6932,7 +7432,9 @@ extension iCloudStorageManager {
             // those records, and leaving that list empty meant every recording in
             // the cloud kept pointing at content this run had just deleted.
             workspace.manifestRecords.recordings = try await fetchBackupRecords(
-                recordType: Self.backupRecordingRecordType)
+                recordType: Self.backupRecordingRecordType,
+                desiredKeys: Self.deletionWorkspaceKeys
+            )
             workspace.manifestRecords.transcripts = try await fetchBackupRecords(
                 recordType: Self.backupTranscriptRecordType)
             workspace.manifestRecords.summaries = try await fetchBackupRecords(
@@ -6951,10 +7453,18 @@ extension iCloudStorageManager {
     }
 
     /// Adds a recording and everything hanging off it to the run's delete batch.
+    ///
+    /// `isExplicit` is true for a deletion request and for a marker's first
+    /// application on this device: its ids are issued even when a stale manifest
+    /// does not list them yet. A replayed marker passes false, so its ids are
+    /// filtered against the manifest like any other replay — tagging replays as
+    /// explicit re-sent every tombstone's deletes on every sync for the whole
+    /// retention window.
     private func planRecordingContentDeletion(
         recordingId: UUID,
         transcriptIds: [UUID],
         summaryIds: [UUID],
+        isExplicit: Bool,
         workspace: CloudDeletionWorkspace,
         into plan: inout CloudDeletionPlan
     ) {
@@ -6964,7 +7474,9 @@ extension iCloudStorageManager {
         )
         let recordingRecordID = CKRecord.ID(recordName: recordingRecordName)
         plan.recordIDsToDelete.insert(recordingRecordID)
-        plan.explicitlyTargetedRecordIDs.insert(recordingRecordID)
+        if isExplicit {
+            plan.explicitlyTargetedRecordIDs.insert(recordingRecordID)
+        }
         plan.recordingRecordNamesToUnindex.insert(recordingRecordName)
 
         var transcriptRecordNames = Set(
@@ -6988,8 +7500,10 @@ extension iCloudStorageManager {
         let explicitlyTargetedSummaryRecordIDs = summaryIds.map {
             CKRecord.ID(recordName: makeBackupRecordName(prefix: Self.backupSummaryRecordPrefix, id: $0))
         }
-        plan.explicitlyTargetedRecordIDs.formUnion(explicitlyTargetedTranscriptRecordIDs)
-        plan.explicitlyTargetedRecordIDs.formUnion(explicitlyTargetedSummaryRecordIDs)
+        if isExplicit {
+            plan.explicitlyTargetedRecordIDs.formUnion(explicitlyTargetedTranscriptRecordIDs)
+            plan.explicitlyTargetedRecordIDs.formUnion(explicitlyTargetedSummaryRecordIDs)
+        }
         plan.recordIDsToDelete.formUnion(transcriptRecordNames.map { CKRecord.ID(recordName: $0) })
         plan.recordIDsToDelete.formUnion(summaryRecordNames.map { CKRecord.ID(recordName: $0) })
         plan.transcriptRecordNamesToUnindex.formUnion(transcriptRecordNames)
@@ -7000,8 +7514,10 @@ extension iCloudStorageManager {
         let explicitlyTargetedLegacySummaryRecordIDs = summaryIds.map {
             CKRecord.ID(recordName: $0.uuidString)
         }
-        plan.recordIDsToDelete.formUnion(explicitlyTargetedLegacySummaryRecordIDs)
-        plan.explicitlyTargetedRecordIDs.formUnion(explicitlyTargetedLegacySummaryRecordIDs)
+        if isExplicit {
+            plan.recordIDsToDelete.formUnion(explicitlyTargetedLegacySummaryRecordIDs)
+            plan.explicitlyTargetedRecordIDs.formUnion(explicitlyTargetedLegacySummaryRecordIDs)
+        }
         for record in workspace.legacySummaryRecords
         where record[CloudKitSummaryRecord.recordingIdField] as? String == recordingId.uuidString {
             plan.recordIDsToDelete.insert(record.recordID)
@@ -7010,12 +7526,15 @@ extension iCloudStorageManager {
 
     private func planTranscriptContentDeletion(
         transcriptId: UUID,
+        isExplicit: Bool,
         into plan: inout CloudDeletionPlan
     ) {
         let recordName = makeBackupRecordName(prefix: Self.backupTranscriptRecordPrefix, id: transcriptId)
         let recordID = CKRecord.ID(recordName: recordName)
         plan.recordIDsToDelete.insert(recordID)
-        plan.explicitlyTargetedRecordIDs.insert(recordID)
+        if isExplicit {
+            plan.explicitlyTargetedRecordIDs.insert(recordID)
+        }
         plan.transcriptRecordNamesToUnindex.insert(recordName)
         // The parent and summary references go in the same cloud mutation. Otherwise
         // a device restoring only the cloud backup could recreate a dangling
@@ -7025,19 +7544,26 @@ extension iCloudStorageManager {
 
     private func planSummaryContentDeletion(
         summaryIds: [UUID],
+        isExplicit: Bool,
         into plan: inout CloudDeletionPlan
     ) {
         for summaryId in summaryIds {
             let recordName = makeBackupRecordName(prefix: Self.backupSummaryRecordPrefix, id: summaryId)
             let recordID = CKRecord.ID(recordName: recordName)
             plan.recordIDsToDelete.insert(recordID)
-            plan.explicitlyTargetedRecordIDs.insert(recordID)
             plan.summaryRecordNamesToUnindex.insert(recordName)
+            if isExplicit {
+                plan.explicitlyTargetedRecordIDs.insert(recordID)
+            }
             // A summary's legacy sync record is named after the summary itself, so it
-            // is the one legacy record that needs no scan to find.
+            // is the one legacy record that needs no scan to find. Legacy ids are
+            // never indexed and pass the manifest filter by design, replay or not:
+            // an older client can still write one after this device's first pass.
             let legacyRecordID = CKRecord.ID(recordName: summaryId.uuidString)
             plan.recordIDsToDelete.insert(legacyRecordID)
-            plan.explicitlyTargetedRecordIDs.insert(legacyRecordID)
+            if isExplicit {
+                plan.explicitlyTargetedRecordIDs.insert(legacyRecordID)
+            }
             // The recording's scalar relationship and lifecycle status have to go too,
             // or a restore resurrects a dangling summary reference from the parent.
             plan.clearedSummaryIds.insert(summaryId.uuidString)
@@ -7058,6 +7584,9 @@ extension iCloudStorageManager {
         // is updated, and the surviving record is still indexed — so the next sync
         // restores data the user deleted, with no marker left to say otherwise. A
         // marker that lives one cycle longer costs a single extra delete.
+        if !plan.expiredMarkerIDsToRetire.isEmpty {
+            activeRunRecorder?.addDeletePlan(retiredMarkers: plan.expiredMarkerIDsToRetire.count)
+        }
         result.removedRecords += try await deleteExistingCloudRecords(
             Array(plan.expiredMarkerIDsToRetire)
         )
@@ -7074,9 +7603,11 @@ extension iCloudStorageManager {
     /// request are retained because content and manifest writes are not atomic: a
     /// first-time delete can target a name the stale manifest does not list yet.
     ///
-    /// Two deliberate exceptions. Legacy `CD_EnhancedSummary` ids were never indexed
-    /// and are found by scan, so they pass through untouched; and an untrusted
-    /// manifest never claimed to name everything, so nothing is filtered against it.
+    /// Two deliberate exceptions. Legacy `CD_EnhancedSummary` ids were never indexed,
+    /// so the manifest cannot vouch for them: they are filtered only against what
+    /// is known about legacy records (`liveLegacyRecordNames`), and pass through
+    /// when nothing is. And an untrusted manifest never claimed to name everything,
+    /// so nothing is filtered against it.
     private static func contentRecordIDsWorthDeleting(
         _ plan: CloudDeletionPlan,
         workspace: CloudDeletionWorkspace?
@@ -7088,14 +7619,110 @@ extension iCloudStorageManager {
         let indexed = manifest.recordings
             .union(manifest.transcripts)
             .union(manifest.summaries)
+        let liveLegacy = liveLegacyRecordNames(in: workspace)
         return plan.recordIDsToDelete.filter { recordID in
             if plan.explicitlyTargetedRecordIDs.contains(recordID) {
                 return true
             }
             let name = recordID.recordName
             let isManifestManaged = manifestManagedRecordPrefixes.contains { name.hasPrefix($0) }
-            return isManifestManaged ? indexed.contains(name) : true
+            if isManifestManaged {
+                return indexed.contains(name)
+            }
+            return liveLegacy.map { $0.contains(name) } ?? true
         }
+    }
+
+    /// The legacy `CD_EnhancedSummary` records known to exist, or nil when this
+    /// run does not know.
+    ///
+    /// A replayed summary tombstone names its legacy record on every sync, and
+    /// those deletes used to be issued every time — fourteen or fifteen a pass on
+    /// an account whose scan had just found no legacy records at all. A scan from
+    /// this run lists them exactly; the absence memo says there are none, and it
+    /// expires and is cleared by any legacy write, so an older client's later
+    /// record is still found. Without either, nothing is known and every legacy
+    /// id is issued as before.
+    private static func liveLegacyRecordNames(in workspace: CloudDeletionWorkspace) -> Set<String>? {
+        if !workspace.legacySummaryRecords.isEmpty {
+            return Set(workspace.legacySummaryRecords.map(\.recordID.recordName))
+        }
+        return legacySummaryRecordsKnownAbsent ? [] : nil
+    }
+
+    /// What a plan's content deletes are made of, counted the same way
+    /// `contentRecordIDsWorthDeleting` decides them.
+    ///
+    /// `deleted=91`, run after run, is either two devices trading uploads and
+    /// deletions forever or ninety-one tombstone replays costing nothing — opposite
+    /// problems behind one number. `alreadyGone=` was meant to separate them and
+    /// cannot: it only counts a delete CloudKit *failed* as missing, and CloudKit
+    /// reports deleting an absent record as success. The origin of each delete does
+    /// separate them, and it is known here without asking the server anything.
+    struct CloudDeleteComposition: Equatable {
+        var suppressedAsAlreadyGone = 0
+        /// Manifest-managed records the manifest still lists: a real removal.
+        var indexedContent = 0
+        /// Markers a later local edit withdrew. They ride in the same batched
+        /// delete as the content ids, so leaving them out let a withdrawal-only run
+        /// report `deleted=N` with no origin at all.
+        var withdrawnMarkers = 0
+        var explicit = 0
+        var legacySummaries = 0
+        var retiredMarkers = 0
+        var untrustedManifest = 0
+    }
+
+    /// Takes the plan's data rather than the plan, so it stays a pure function the
+    /// tests can drive without the private planning types.
+    /// `indexedRecordNames` is nil when the manifest is not trusted.
+    static func deleteComposition(
+        recordIDsToDelete: Set<CKRecord.ID>,
+        explicitlyTargetedRecordIDs: Set<CKRecord.ID>,
+        expiredMarkerCount: Int,
+        withdrawnMarkerCount: Int,
+        indexedRecordNames: Set<String>?,
+        liveLegacyRecordNames: Set<String>? = nil
+    ) -> CloudDeleteComposition {
+        var composition = CloudDeleteComposition()
+        composition.retiredMarkers = expiredMarkerCount
+        composition.withdrawnMarkers = withdrawnMarkerCount
+
+        guard let indexed = indexedRecordNames else {
+            // Nothing was filtered, so nothing can be called provably gone.
+            composition.untrustedManifest = recordIDsToDelete.count
+            return composition
+        }
+
+        for recordID in recordIDsToDelete {
+            if explicitlyTargetedRecordIDs.contains(recordID) {
+                composition.explicit += 1
+                continue
+            }
+            let name = recordID.recordName
+            let isManifestManaged = manifestManagedRecordPrefixes.contains { name.hasPrefix($0) }
+            if !isManifestManaged {
+                // Legacy `CD_EnhancedSummary` ids were never indexed. They are
+                // issued unless the legacy records are known and this one is not
+                // among them — the same decision `contentRecordIDsWorthDeleting`
+                // makes — and an issued one is still reported by origin, because a
+                // steady `deleted=` made of these looks alarming when it is inert.
+                if let liveLegacyRecordNames, !liveLegacyRecordNames.contains(name) {
+                    composition.suppressedAsAlreadyGone += 1
+                } else {
+                    composition.legacySummaries += 1
+                }
+            } else if indexed.contains(name) {
+                // Issued, and the manifest says the record is live. This is the one
+                // origin that means content is genuinely going away, so leaving it
+                // out made `deleted=` rise with no `deleteOrigin[...]` to explain it
+                // — hiding exactly the case the breakdown exists to expose.
+                composition.indexedContent += 1
+            } else {
+                composition.suppressedAsAlreadyGone += 1
+            }
+        }
+        return composition
     }
 
     private func applyDeletionPlan(
@@ -7103,6 +7730,34 @@ extension iCloudStorageManager {
         workspace: CloudDeletionWorkspace?
     ) async throws -> CloudDeletionCommitResult {
         var result = CloudDeletionCommitResult()
+        let trustedManifest = workspace.flatMap { workspace -> Set<String>? in
+            guard workspace.manifestRecords.isTrusted else { return nil }
+            let manifest = workspace.manifestRecords.manifest
+            return manifest.recordings.union(manifest.transcripts).union(manifest.summaries)
+        }
+        let composition = Self.deleteComposition(
+            recordIDsToDelete: plan.recordIDsToDelete,
+            explicitlyTargetedRecordIDs: plan.explicitlyTargetedRecordIDs,
+            expiredMarkerCount: plan.expiredMarkerIDsToRetire.count,
+            withdrawnMarkerCount: plan.markerIDsToWithdraw.count,
+            indexedRecordNames: trustedManifest,
+            liveLegacyRecordNames: workspace.flatMap { workspace in
+                workspace.manifestRecords.isTrusted ? Self.liveLegacyRecordNames(in: workspace) : nil
+            }
+        )
+        // Everything below rides in the batch issued on the next line.
+        // `composition.retiredMarkers` deliberately does not: those go out in a
+        // second batch from `commitDeletionPlan`, after stages that can throw, and
+        // reporting them here let a failed run claim `deleteOrigin[markers=N]` for
+        // a delete that was never issued.
+        activeRunRecorder?.addDeletePlan(
+            suppressedAsAlreadyGone: composition.suppressedAsAlreadyGone,
+            indexedContent: composition.indexedContent,
+            withdrawnMarkers: composition.withdrawnMarkers,
+            explicit: composition.explicit,
+            legacySummaries: composition.legacySummaries,
+            untrustedManifest: composition.untrustedManifest
+        )
         result.removedRecords = try await deleteExistingCloudRecords(
             Self.contentRecordIDsWorthDeleting(plan, workspace: workspace)
                 + Array(plan.markerIDsToWithdraw)
@@ -7211,14 +7866,13 @@ extension iCloudStorageManager {
             record[CloudKitSummaryRecord.lastModifiedField] = syncClock.now
             legacyRecordsToSave.append(record)
         }
-        do {
+        if !legacyRecordsToSave.isEmpty {
+            // This is part of the same deletion contract as the indexed records.
+            // A failed reference clear must keep the caller's durable mutation
+            // queued; acknowledging the tombstone here would let restore recreate
+            // a legacy summary that still points at the deleted transcript.
             try await saveBackupRecords(legacyRecordsToSave)
             result.clearedReferences += legacyRecordsToSave.count
-        } catch {
-            AppLog.shared.iCloudSync(
-                "Could not clear deleted transcript references from \(legacyRecordsToSave.count) legacy summary record(s): \(error.localizedDescription)",
-                level: .error
-            )
         }
 
         return result
@@ -7235,6 +7889,7 @@ extension iCloudStorageManager {
             recordingId: recordingId,
             transcriptIds: transcriptIds,
             summaryIds: summaryIds,
+            isExplicit: true,
             workspace: workspace,
             into: &plan
         )
@@ -7246,7 +7901,7 @@ extension iCloudStorageManager {
     ) async throws -> Int {
         let workspace = try await makeDeletionWorkspace(needsLegacySummaryRecords: true)
         var plan = CloudDeletionPlan()
-        planTranscriptContentDeletion(transcriptId: transcriptId, into: &plan)
+        planTranscriptContentDeletion(transcriptId: transcriptId, isExplicit: true, into: &plan)
         return try await commitDeletionPlan(plan, workspace: workspace).removedRecords
     }
 
@@ -7255,7 +7910,7 @@ extension iCloudStorageManager {
     ) async throws -> Int {
         let workspace = try await makeDeletionWorkspace(needsLegacySummaryRecords: false)
         var plan = CloudDeletionPlan()
-        planSummaryContentDeletion(summaryIds: summaryIds, into: &plan)
+        planSummaryContentDeletion(summaryIds: summaryIds, isExplicit: true, into: &plan)
         return try await commitDeletionPlan(plan, workspace: workspace).removedRecords
     }
 
@@ -7294,6 +7949,56 @@ extension iCloudStorageManager {
     /// immutable value types, so there is nothing for that to race with.
     nonisolated private static let legacySummaryRecordsAbsentAtKey = "iCloudLegacySummaryRecordsAbsentAtV2"
     nonisolated private static let legacySummaryRecordsAbsenceTTL: TimeInterval = 15 * 60
+
+    // MARK: - Issued deletion markers
+
+    /// V2 stores identities (name + deletion time); V1 stored bare names, which
+    /// could not tell a reused marker name from the marker it replaced.
+    nonisolated static let issuedDeletionMarkerIdentitiesKey = "iCloudIssuedDeletionMarkerIdentitiesV2"
+    nonisolated private static let legacyIssuedDeletionMarkerNamesKey = "iCloudIssuedDeletionMarkerNames"
+
+    /// One marker's identity: its record name and its `deletedAt`, to the
+    /// millisecond. A marker re-created for a later delete of the same item has
+    /// the same name and a later time. A marker with no usable time is
+    /// identified by name alone.
+    nonisolated static func deletionMarkerIdentity(recordName: String, deletedAt: Date?) -> String {
+        guard let deletedAt else { return "\(recordName)@undated" }
+        return "\(recordName)@\(Int64(deletedAt.timeIntervalSince1970 * 1000))"
+    }
+
+    /// Identities of the deletion markers this device has applied and issued at
+    /// least once. Device-local: every device issues a marker explicitly on its
+    /// own first pass.
+    nonisolated static func loadIssuedDeletionMarkerIdentities(
+        defaults: UserDefaults = .standard
+    ) -> Set<String> {
+        // The V1 set named markers without their time; it is dropped rather than
+        // trusted, which costs one explicit pass per live marker.
+        defaults.removeObject(forKey: legacyIssuedDeletionMarkerNamesKey)
+        return Set(defaults.stringArray(forKey: issuedDeletionMarkerIdentitiesKey) ?? [])
+    }
+
+    nonisolated static func saveIssuedDeletionMarkerIdentities(
+        _ identities: Set<String>,
+        defaults: UserDefaults = .standard
+    ) {
+        if identities.isEmpty {
+            defaults.removeObject(forKey: issuedDeletionMarkerIdentitiesKey)
+        } else {
+            defaults.set(identities.sorted(), forKey: issuedDeletionMarkerIdentitiesKey)
+        }
+    }
+
+    /// The issued set after a committed run: every marker the run applied, minus
+    /// the ones it retired. Markers withdrawn or retired elsewhere are absent
+    /// from `applicableMarkerIdentities` and drop out on their own, and a run
+    /// that finds no markers at all empties the set.
+    nonisolated static func issuedDeletionMarkerIdentitiesAfterCommit(
+        applicableMarkerIdentities: [String],
+        retiredMarkerIdentities: [String]
+    ) -> Set<String> {
+        Set(applicableMarkerIdentities).subtracting(retiredMarkerIdentities)
+    }
 
     nonisolated static var legacySummaryRecordsKnownAbsent: Bool {
         guard let absentAt = UserDefaults.standard.object(forKey: legacySummaryRecordsAbsentAtKey) as? Date else {
@@ -7515,97 +8220,201 @@ extension iCloudStorageManager {
         return "\(size)-\(Int64(modifiedTime))"
     }
 
+    /// The backup state signature for rows already read on the main context.
+    ///
+    /// Copying the values is all that stays on the main actor; the hash — a byte
+    /// walk over every transcript and summary body — and the audio file stats run
+    /// on a background task.
     private func computeBackupStateSignature(
         recordings: [RecordingEntry],
         transcripts: [TranscriptEntry],
         summaries: [SummaryEntry],
-        appCoordinator: AppDataCoordinator,
         options: CloudBackupOptions
-    ) -> String {
+    ) async -> String {
+        let input = Self.backupSignatureInput(
+            recordings: recordings,
+            transcripts: transcripts,
+            summaries: summaries,
+            options: options,
+            settings: options.includeSettings
+                ? collectSettingsForBackup(includeSensitiveSettings: options.includeSensitiveSettings)
+                : nil,
+            documentsURL: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        )
+        return await Task.detached(priority: .utility) {
+            Self.backupStateSignature(for: input)
+        }.value
+    }
+
+    /// Everything a backup state signature covers, copied out of Core Data so it
+    /// can be hashed off the main actor.
+    struct BackupSignatureInput: Sendable {
+        struct Recording: Sendable {
+            var tokens: [String]
+            /// Where the audio may be, in `CoreDataManager.getAbsoluteURL` order.
+            /// Empty unless audio is part of the backup.
+            var audioCandidatePaths: [String]
+        }
+
+        struct Setting: Sendable {
+            var key: String
+            var value: Data
+        }
+
+        var header: [String]
+        var recordings: [Recording]
+        var transcripts: [[String]]
+        var summaries: [[String]]
+        /// nil when settings are not backed up.
+        var settings: (sensitiveToken: String, values: [Setting])?
+    }
+
+    /// Copies the signature's values out of managed objects. Call on the queue of
+    /// the context that owns the rows.
+    nonisolated static func backupSignatureInput(
+        recordings: [RecordingEntry],
+        transcripts: [TranscriptEntry],
+        summaries: [SummaryEntry],
+        options: CloudBackupOptions,
+        settings: (values: [String: Data], includedSensitiveSettings: Bool)?,
+        documentsURL: URL?
+    ) -> BackupSignatureInput {
+        func dateToken(_ date: Date?) -> String {
+            guard let date else { return "-" }
+            return String(Int64(date.timeIntervalSince1970 * 1000))
+        }
+
+        let header = [
+            "v3",
+            options.includeAudioFiles ? "audio:on" : "audio:off",
+            options.includeSettings ? "settings:on" : "settings:off",
+            options.includeSensitiveSettings ? "sensitive:on" : "sensitive:off"
+        ]
+
+        let recordingInputs = recordings
+            .sorted { ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "") }
+            .map { recording -> BackupSignatureInput.Recording in
+                let tokens = [
+                    recording.id?.uuidString ?? "-",
+                    recording.recordingName ?? "-",
+                    recording.recordingURL ?? "-",
+                    dateToken(recording.recordingDate),
+                    dateToken(recording.createdAt),
+                    dateToken(recording.lastModified),
+                    String(recording.fileSize),
+                    String(recording.duration),
+                    recording.audioQuality ?? "-",
+                    recording.transcriptionStatus ?? "-",
+                    recording.summaryStatus ?? "-",
+                    recording.transcriptId?.uuidString ?? "-",
+                    recording.summaryId?.uuidString ?? "-",
+                    String(recording.locationLatitude),
+                    String(recording.locationLongitude),
+                    String(recording.locationAccuracy),
+                    dateToken(recording.locationTimestamp),
+                    recording.locationAddress ?? "-"
+                ]
+                var audioCandidatePaths: [String] = []
+                if options.includeAudioFiles,
+                   let storedURL = recording.recordingURL,
+                   let documentsURL {
+                    audioCandidatePaths = CoreDataManager
+                        .storedURLCandidates(storedURL, documentsURL: documentsURL)
+                        .map(\.path)
+                }
+                return BackupSignatureInput.Recording(tokens: tokens, audioCandidatePaths: audioCandidatePaths)
+            }
+
+        let transcriptInputs = transcripts
+            .sorted { ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "") }
+            .map { transcript in
+                [
+                    transcript.id?.uuidString ?? "-",
+                    transcript.recordingId?.uuidString ?? "-",
+                    transcript.engine ?? "-",
+                    dateToken(transcript.createdAt),
+                    dateToken(transcript.lastModified),
+                    String(transcript.processingTime),
+                    String(transcript.confidence),
+                    transcript.segments ?? "-",
+                    transcript.speakerMappings ?? "-",
+                    transcript.selectedRepresentation ?? "-"
+                ]
+            }
+
+        let summaryInputs = summaries
+            .sorted { ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "") }
+            .map { summary in
+                [
+                    summary.id?.uuidString ?? "-",
+                    summary.recordingId?.uuidString ?? "-",
+                    summary.transcriptId?.uuidString ?? "-",
+                    summary.summary ?? "-",
+                    summary.tasks ?? "-",
+                    summary.reminders ?? "-",
+                    summary.titles ?? "-",
+                    summary.contentType ?? "-",
+                    summary.aiMethod ?? "-",
+                    dateToken(summary.generatedAt),
+                    String(summary.version),
+                    String(summary.wordCount),
+                    String(summary.originalLength),
+                    String(summary.compressionRatio),
+                    String(summary.confidence),
+                    String(summary.processingTime)
+                ]
+            }
+
+        let settingsInput = settings.map { settings in
+            (
+                sensitiveToken: settings.includedSensitiveSettings ? "settings-sensitive:yes" : "settings-sensitive:no",
+                values: settings.values.keys.sorted().compactMap { key in
+                    settings.values[key].map { BackupSignatureInput.Setting(key: key, value: $0) }
+                }
+            )
+        }
+
+        return BackupSignatureInput(
+            header: header,
+            recordings: recordingInputs,
+            transcripts: transcriptInputs,
+            summaries: summaryInputs,
+            settings: settingsInput
+        )
+    }
+
+    /// Hashes a signature input. Pure apart from the audio file stats, and safe on
+    /// any thread. Produces the same digest the main-actor version always did, so
+    /// stored signatures stay valid across the change.
+    nonisolated static func backupStateSignature(for input: BackupSignatureInput) -> String {
         var hashBuilder = StableHashBuilder()
-        hashBuilder.combine("v3")
-        hashBuilder.combine(options.includeAudioFiles ? "audio:on" : "audio:off")
-        hashBuilder.combine(options.includeSettings ? "settings:on" : "settings:off")
-        hashBuilder.combine(options.includeSensitiveSettings ? "sensitive:on" : "sensitive:off")
+        input.header.forEach { hashBuilder.combine($0) }
 
-        let sortedRecordings = recordings.sorted {
-            ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
-        }
-        for recording in sortedRecordings {
-            hashBuilder.combine(recording.id?.uuidString ?? "-")
-            hashBuilder.combine(recording.recordingName ?? "-")
-            hashBuilder.combine(recording.recordingURL ?? "-")
-            hashBuilder.combine(dateToken(recording.recordingDate))
-            hashBuilder.combine(dateToken(recording.createdAt))
-            hashBuilder.combine(dateToken(recording.lastModified))
-            hashBuilder.combine(String(recording.fileSize))
-            hashBuilder.combine(String(recording.duration))
-            hashBuilder.combine(recording.audioQuality ?? "-")
-            hashBuilder.combine(recording.transcriptionStatus ?? "-")
-            hashBuilder.combine(recording.summaryStatus ?? "-")
-            hashBuilder.combine(recording.transcriptId?.uuidString ?? "-")
-            hashBuilder.combine(recording.summaryId?.uuidString ?? "-")
-            hashBuilder.combine(String(recording.locationLatitude))
-            hashBuilder.combine(String(recording.locationLongitude))
-            hashBuilder.combine(String(recording.locationAccuracy))
-            hashBuilder.combine(dateToken(recording.locationTimestamp))
-            hashBuilder.combine(recording.locationAddress ?? "-")
-
-            if options.includeAudioFiles,
-               let localURL = appCoordinator.getAbsoluteURL(for: recording),
-               FileManager.default.fileExists(atPath: localURL.path) {
-                hashBuilder.combine(localURL.lastPathComponent)
-                hashBuilder.combine(audioFileSignature(for: localURL))
+        let fileManager = FileManager.default
+        for recording in input.recordings {
+            recording.tokens.forEach { hashBuilder.combine($0) }
+            // Same resolution as `getAbsoluteURL`: the first candidate that exists.
+            if let path = recording.audioCandidatePaths.first(where: { fileManager.fileExists(atPath: $0) }) {
+                let attributes = try? fileManager.attributesOfItem(atPath: path)
+                let size = (attributes?[.size] as? Int64) ?? 0
+                let modifiedTime = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                hashBuilder.combine((path as NSString).lastPathComponent)
+                hashBuilder.combine("\(size)-\(Int64(modifiedTime))")
             }
         }
-
-        let sortedTranscripts = transcripts.sorted {
-            ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+        for transcript in input.transcripts {
+            transcript.forEach { hashBuilder.combine($0) }
         }
-        for transcript in sortedTranscripts {
-            hashBuilder.combine(transcript.id?.uuidString ?? "-")
-            hashBuilder.combine(transcript.recordingId?.uuidString ?? "-")
-            hashBuilder.combine(transcript.engine ?? "-")
-            hashBuilder.combine(dateToken(transcript.createdAt))
-            hashBuilder.combine(dateToken(transcript.lastModified))
-            hashBuilder.combine(String(transcript.processingTime))
-            hashBuilder.combine(String(transcript.confidence))
-            hashBuilder.combine(transcript.segments ?? "-")
-            hashBuilder.combine(transcript.speakerMappings ?? "-")
+        for summary in input.summaries {
+            summary.forEach { hashBuilder.combine($0) }
         }
-
-        let sortedSummaries = summaries.sorted {
-            ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
-        }
-        for summary in sortedSummaries {
-            hashBuilder.combine(summary.id?.uuidString ?? "-")
-            hashBuilder.combine(summary.recordingId?.uuidString ?? "-")
-            hashBuilder.combine(summary.transcriptId?.uuidString ?? "-")
-            hashBuilder.combine(summary.summary ?? "-")
-            hashBuilder.combine(summary.tasks ?? "-")
-            hashBuilder.combine(summary.reminders ?? "-")
-            hashBuilder.combine(summary.titles ?? "-")
-            hashBuilder.combine(summary.contentType ?? "-")
-            hashBuilder.combine(summary.aiMethod ?? "-")
-            hashBuilder.combine(dateToken(summary.generatedAt))
-            hashBuilder.combine(String(summary.version))
-            hashBuilder.combine(String(summary.wordCount))
-            hashBuilder.combine(String(summary.originalLength))
-            hashBuilder.combine(String(summary.compressionRatio))
-            hashBuilder.combine(String(summary.confidence))
-            hashBuilder.combine(String(summary.processingTime))
-        }
-
-        if options.includeSettings {
-            let settings = collectSettingsForBackup(includeSensitiveSettings: options.includeSensitiveSettings)
-            hashBuilder.combine(settings.includedSensitiveSettings ? "settings-sensitive:yes" : "settings-sensitive:no")
-            for key in settings.values.keys.sorted() {
-                guard let valueData = settings.values[key] else { continue }
-                hashBuilder.combine(key)
-                hashBuilder.combine(valueData)
+        if let settings = input.settings {
+            hashBuilder.combine(settings.sensitiveToken)
+            for setting in settings.values {
+                hashBuilder.combine(setting.key)
+                hashBuilder.combine(setting.value)
             }
         }
-
         return hashBuilder.hexDigest
     }
 
@@ -7954,7 +8763,10 @@ extension iCloudStorageManager {
     /// recovery, and schema diagnostics. Routine sync uses the manifest instead —
     /// a query walks every record in the zone and is what made an ordinary
     /// activation cost a full enumeration.
-    private func fetchBackupRecords(recordType: String) async throws -> [CKRecord] {
+    private func fetchBackupRecords(
+        recordType: String,
+        desiredKeys: [CKRecord.FieldKey]? = nil
+    ) async throws -> [CKRecord] {
         // A server-requested backoff covers queries too. Starting a scan during one
         // is exactly the traffic CloudKit asked us to stop sending — and returning
         // an empty list would let the caller read the backoff as an empty cloud.
@@ -7973,7 +8785,7 @@ extension iCloudStorageManager {
         // hole in the dataset that no fallback fixes and none of them should hide.
         let scan: QueryScanResult
         do {
-            scan = try await runQueryScan(recordType: recordType)
+            scan = try await runQueryScan(recordType: recordType, desiredKeys: desiredKeys)
         } catch let error as CKError {
             // A query does not run through the batch executor, so the retry policy
             // never sees this error. Falling straight into a zone scan would put
@@ -8008,7 +8820,10 @@ extension iCloudStorageManager {
             return scan.records
         }
 
-        let zoneQueryRecords = try await fetchBackupRecordsInDefaultZoneQuery(recordType: recordType)
+        let zoneQueryRecords = try await fetchBackupRecordsInDefaultZoneQuery(
+            recordType: recordType,
+            desiredKeys: desiredKeys
+        )
         if !zoneQueryRecords.isEmpty {
             return zoneQueryRecords
         }
@@ -8068,13 +8883,16 @@ extension iCloudStorageManager {
 
     /// Walks every page of a type query, keeping the records and the per-record
     /// failures apart so the caller can tell a smaller dataset from an incomplete read.
-    private func runQueryScan(recordType: String) async throws -> QueryScanResult {
+    private func runQueryScan(
+        recordType: String,
+        desiredKeys: [CKRecord.FieldKey]?
+    ) async throws -> QueryScanResult {
         let query = CKQuery(recordType: recordType, predicate: NSPredicate(value: true))
         var scan = QueryScanResult()
         var page = try await cloudTransport.records(
             matching: query,
             inZoneWith: nil,
-            desiredKeys: nil,
+            desiredKeys: desiredKeys,
             resultsLimit: CKQueryOperation.maximumResults
         )
 
@@ -8087,7 +8905,7 @@ extension iCloudStorageManager {
             }
             page = try await cloudTransport.records(
                 continuingMatchFrom: queryCursor,
-                desiredKeys: nil,
+                desiredKeys: desiredKeys,
                 resultsLimit: CKQueryOperation.maximumResults
             )
         }
@@ -8095,15 +8913,25 @@ extension iCloudStorageManager {
         return scan
     }
 
-    private func fetchBackupRecordsInDefaultZoneQuery(recordType: String) async throws -> [CKRecord] {
+    private func fetchBackupRecordsInDefaultZoneQuery(
+        recordType: String,
+        desiredKeys: [CKRecord.FieldKey]?
+    ) async throws -> [CKRecord] {
         let query = CKQuery(recordType: recordType, predicate: NSPredicate(value: true))
         let page = try await cloudTransport.records(
             matching: query,
             inZoneWith: CKRecordZone.default().zoneID,
-            desiredKeys: nil,
+            desiredKeys: desiredKeys,
             resultsLimit: 1000
         )
-        return try page.recordsOrThrow()
+        return try await CloudQueryPagination.collect(
+            firstPage: (try page.recordsOrThrow(), page.queryCursor)
+        ) { cursor in
+            let next = try await cloudTransport.records(
+                continuingMatchFrom: cursor, desiredKeys: desiredKeys, resultsLimit: 1000
+            )
+            return (try next.recordsOrThrow(), next.queryCursor)
+        }
     }
 
     private func fetchBackupRecordsUsingZoneChanges(recordType: String) async throws -> [CKRecord] {
@@ -8251,6 +9079,70 @@ extension iCloudStorageManager {
     /// Posted when the network comes back and durable work is still queued.
     static let networkRestoredNotification = Notification.Name("iCloudNetworkRestored")
 
+    /// Whether a cloud recording carries nothing this device could keep.
+    ///
+    /// `CoreDataManager.cleanupOrphanedRecordings` deletes any local recording with
+    /// no audio, no transcript and no summary — deliberately without a tombstone,
+    /// because a tombstone would take a good recording and its audio down on every
+    /// device. Restore applied no equivalent test, so a cloud recording in that
+    /// shape was recreated on every pass and deleted again by the next launch's
+    /// cleanup: a loop with no exit. It also changed the local dataset on every
+    /// launch, which kept `localDataDiffersFromLastBackup` permanently true and
+    /// stopped the maintenance throttle from ever suppressing a routine sync.
+    ///
+    /// Deliberately narrow, and it must stay that way. A metadata-only cloud
+    /// recording is *not* enough on its own: a restore run with `includeAudioFiles`
+    /// off produces exactly that, and discovering those records is its own tested
+    /// requirement. Three things have to be absent together before this device
+    /// declines to materialize the row:
+    ///
+    /// - no `recordingURL`, so the record does not even name audio elsewhere,
+    /// - no audio backup fields, so there is no asset in the cloud to fetch later,
+    /// - no transcript and no summary record for it in this run's snapshot.
+    ///
+    /// Keyed on the transcript and summary *records* rather than the recording's own
+    /// `transcriptId`/`summaryId` fields, because those are what
+    /// `cleanupOrphanedRecordings` effectively tests: an id pointing at a record that
+    /// no longer exists is precisely the shape that kept regenerating the orphan.
+    ///
+    /// Skipping is never destructive: the cloud record is left untouched, so a pass
+    /// working from a partial snapshot simply restores it on a later, complete one.
+    static func cloudRecordingHasNothingToRestore(
+        _ record: CKRecord,
+        recordingId: UUID,
+        transcriptRecordingIds: Set<UUID>,
+        summaryRecordingIds: Set<UUID>
+    ) -> Bool {
+        if transcriptRecordingIds.contains(recordingId) || summaryRecordingIds.contains(recordingId) {
+            return false
+        }
+        if let url = record[fieldRecordingURL] as? String, !url.isEmpty {
+            return false
+        }
+        return !cloudRecordingNamesAudio(record)
+    }
+
+    /// Whether a recording record names audio, judged from metadata alone.
+    /// Recording records are fetched without `audioAsset` on the routine path, so
+    /// this must never depend on the asset being present. An empty string or a zero
+    /// count is a cleared field, not audio — treating it as audio would leave the
+    /// restore/cleanup loop running.
+    private static func cloudRecordingNamesAudio(_ record: CKRecord) -> Bool {
+        if let signature = record[fieldAudioSignature] as? String, !signature.isEmpty {
+            return true
+        }
+        if let fileName = record[fieldAudioFileName] as? String, !fileName.isEmpty {
+            return true
+        }
+        if let byteCount = record[fieldAudioByteCount] as? Int64, byteCount > 0 {
+            return true
+        }
+        if let byteCount = record[fieldAudioByteCount] as? Int, byteCount > 0 {
+            return true
+        }
+        return record[fieldAudioAsset] != nil
+    }
+
     /// True when this device should write its version over the cloud record.
     static func shouldUploadLocalVersion(localTimestamp: Date?, cloudTimestamp: Date?) -> Bool {
         guard let localTimestamp, let cloudTimestamp else { return true }
@@ -8261,6 +9153,19 @@ extension iCloudStorageManager {
     static func shouldApplyCloudVersion(cloudTimestamp: Date?, localTimestamp: Date?) -> Bool {
         guard let cloudTimestamp, let localTimestamp else { return true }
         return cloudTimestamp >= localTimestamp
+    }
+
+    /// The timestamp a restored summary row takes from its cloud record.
+    ///
+    /// It has to be the one the two legs compare — `lastModified` first — and not
+    /// `generatedAt` on its own. `SummaryEntry` has a single timestamp, so a cloud
+    /// record whose `lastModified` is later than its `generatedAt` (an older build
+    /// or another client wrote them apart) restored a row that was still older
+    /// than the cloud copy: the backup leg declined to upload it and the restore
+    /// leg wrote the same stale value again, on every sync, forever. Taking the
+    /// compared value makes the row agree with the cloud after one pass.
+    static func restoredSummaryTimestamp(cloudContentTimestamp: Date?, cloudGeneratedAt: Date?) -> Date? {
+        cloudContentTimestamp ?? cloudGeneratedAt
     }
 
     /// True when a local item changed after another device deleted it, so the later
@@ -8421,9 +9326,78 @@ extension iCloudStorageManager {
 
     /// Brings the audio assets down for records that are about to be written to
     /// disk. The snapshot deliberately arrives without them.
-    private func recordingRecordsWithAudioAssets(_ records: [CKRecord]) async throws -> [CKRecord] {
+    /// Whether a cloud recording's audio has to be brought down to this device.
+    ///
+    /// Only when it is not here already: no local file, or one whose size differs
+    /// from the size the cloud record states. Asking only "does the cloud record
+    /// have audio" refetched every backed-up asset on every sync, and the restore
+    /// loop then copied each one over the identical local file — gigabytes of
+    /// downloads and disk writes a day for a library that had not changed. A cloud
+    /// record with no stated size (an older backup) cannot show a difference, so
+    /// existing local audio is kept.
+    nonisolated static func cloudAudioNeedsDownload(
+        localAudioByteCount: Int64?,
+        cloudAudioByteCount: Int64?
+    ) -> Bool {
+        guard let localAudioByteCount else { return true }
+        guard let cloudAudioByteCount, cloudAudioByteCount > 0 else { return false }
+        return localAudioByteCount != cloudAudioByteCount
+    }
+
+    private static func cloudAudioByteCount(_ record: CKRecord) -> Int64? {
+        if let byteCount = record[fieldAudioByteCount] as? Int64 { return byteCount }
+        if let byteCount = record[fieldAudioByteCount] as? Int { return Int64(byteCount) }
+        return nil
+    }
+
+    /// The size of a recording's audio file on this device, or nil when there is
+    /// no file.
+    private func localAudioByteCount(
+        for recording: RecordingEntry,
+        appCoordinator: AppDataCoordinator,
+        fileManager: FileManager
+    ) -> Int64? {
+        guard let url = appCoordinator.coreDataManager.getAbsoluteURL(for: recording),
+              let size = (try? fileManager.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else {
+            return nil
+        }
+        return size.int64Value
+    }
+
+    private func localAudioByteCountsByRecordingId(
+        appCoordinator: AppDataCoordinator,
+        fileManager: FileManager
+    ) throws -> [UUID: Int64] {
+        var byteCounts: [UUID: Int64] = [:]
+        for recording in try appCoordinator.coreDataManager.getAllRecordings() {
+            guard let id = recording.id,
+                  let byteCount = localAudioByteCount(
+                      for: recording, appCoordinator: appCoordinator, fileManager: fileManager
+                  ) else { continue }
+            byteCounts[id] = byteCount
+        }
+        return byteCounts
+    }
+
+    private func recordingRecordsWithAudioAssets(
+        _ records: [CKRecord],
+        localAudioByteCounts: [UUID: Int64]
+    ) async throws -> [CKRecord] {
+        // Requiring `audioSignature` skipped older backups: they carry an asset
+        // but predate that field, so a bootstrap scan — which omits `audioAsset`
+        // — handed them to the restore loop with no asset at all and they were
+        // silently restored as metadata-only entries. Any record whose audio
+        // metadata says an asset should be there is refetched.
         let recordsMissingAssets = records.filter { record in
-            record[Self.fieldAudioSignature] != nil && record[Self.fieldAudioAsset] == nil
+            guard record[Self.fieldAudioAsset] == nil, hasAudioBackupFields(record) else { return false }
+            let recordingId = decodeBackupRecordUUID(
+                recordName: record.recordID.recordName,
+                prefix: Self.backupRecordingRecordPrefix
+            )
+            return Self.cloudAudioNeedsDownload(
+                localAudioByteCount: recordingId.flatMap { localAudioByteCounts[$0] },
+                cloudAudioByteCount: Self.cloudAudioByteCount(record)
+            )
         }
         guard !recordsMissingAssets.isEmpty else { return records }
 
@@ -8447,7 +9421,7 @@ extension iCloudStorageManager {
     /// identifier — because the cloud copy is deduplicated by one and the local rows
     /// by the other. If they disagree, devices trade uploads and deletions forever.
     /// Rows with no recording are never grouped, so they are always kept.
-    static func latestPerRecording<Item>(
+    nonisolated static func latestPerRecording<Item>(
         _ items: [Item],
         recordingId: (Item) -> UUID?,
         timestamp: (Item) -> Date?,
@@ -8660,7 +9634,11 @@ extension iCloudStorageManager {
     }
 
     @discardableResult
-    private func saveBackupRecords(_ records: [CKRecord]) async throws -> BackupSaveOutcome {
+    private func saveBackupRecords(
+        _ records: [CKRecord],
+        validate: (@MainActor () throws -> Void)? = nil
+    ) async throws -> BackupSaveOutcome {
+        try validate?()
         guard !records.isEmpty else { return BackupSaveOutcome() }
 
         var pending = records
@@ -8669,7 +9647,7 @@ extension iCloudStorageManager {
         var attempt = 0
 
         while !pending.isEmpty {
-            let outcome = try await cloudExecutor.save(pending)
+            let outcome = try await cloudExecutor.save(pending, validate: validate)
             recordMetrics(modify: outcome)
 
             for (recordID, savedRecord) in outcome.saved {
@@ -8817,8 +9795,21 @@ extension iCloudStorageManager {
         }
     }
 
-    static func backupSourceSelection(from coreDataManager: CoreDataManager) -> CloudBackupSourceSelection {
-        let allRecordings = coreDataManager.getAllRecordings()
+    static func backupSourceSelection(from coreDataManager: CoreDataManager) throws -> CloudBackupSourceSelection {
+        backupSourceSelection(
+            allRecordings: try coreDataManager.getAllRecordings(),
+            allTranscripts: try coreDataManager.getAllTranscripts(),
+            allSummaries: try coreDataManager.getAllSummaries()
+        )
+    }
+
+    /// The selection rules over rows already fetched, from any context. Call on
+    /// that context's queue.
+    nonisolated static func backupSourceSelection(
+        allRecordings: [RecordingEntry],
+        allTranscripts: [TranscriptEntry],
+        allSummaries: [SummaryEntry]
+    ) -> CloudBackupSourceSelection {
         let excludedRecordingIds = Set(allRecordings.compactMap { recording in
             recording.isCloudSyncDisabled ? recording.id : nil
         })
@@ -8826,11 +9817,11 @@ extension iCloudStorageManager {
             guard let recordingId = recording.id else { return true }
             return !excludedRecordingIds.contains(recordingId)
         }
-        let syncableTranscripts = coreDataManager.getAllTranscripts().filter { transcript in
+        let syncableTranscripts = allTranscripts.filter { transcript in
             guard let recordingId = transcript.recordingId else { return true }
             return !excludedRecordingIds.contains(recordingId)
         }
-        let syncableSummaries = coreDataManager.getAllSummaries().filter { summary in
+        let syncableSummaries = allSummaries.filter { summary in
             let recordingId = summary.recordingId ?? summary.recording?.id
             guard let recordingId else { return true }
             return !excludedRecordingIds.contains(recordingId)
@@ -8868,13 +9859,13 @@ extension iCloudStorageManager {
     /// iCloud deletion markers are written — see `deleteSupersededDuplicates`.
     func pruneSupersededLocalDuplicates(
         appCoordinator: AppDataCoordinator
-    ) -> (transcripts: Int, summaries: Int) {
-        let selection = Self.backupSourceSelection(from: appCoordinator.coreDataManager)
+    ) throws -> (transcripts: Int, summaries: Int) {
+        let selection = try Self.backupSourceSelection(from: appCoordinator.coreDataManager)
         guard !selection.supersededTranscripts.isEmpty || !selection.supersededSummaries.isEmpty else {
             return (0, 0)
         }
 
-        return appCoordinator.coreDataManager.deleteSupersededDuplicates(
+        return try appCoordinator.coreDataManager.deleteSupersededDuplicates(
             transcriptIds: selection.supersededTranscripts.compactMap(\.id),
             summaryIds: selection.supersededSummaries.compactMap(\.id)
         )
@@ -8998,6 +9989,23 @@ extension iCloudStorageManager {
             recordType: Self.backupSettingsRecordType,
             recordID: recordID)
 
+        // A quiet device used to upload this record on every routine pass, because
+        // the payload carries `createdAt` and the record carries `settingsUpdatedAt`
+        // — both stamped fresh each run, so nothing ever looked equal. That was the
+        // whole of a permanent `saved=1`, and it is indistinguishable in the metrics
+        // from a device genuinely sending an edit.
+        let existingPayload = (record[Self.fieldSettingsPayload] as? Data)
+            .flatMap { try? JSONDecoder().decode(CodableSettingsBackupPayload.self, from: $0) }
+        if intValue(from: record[Self.fieldSettingsSchemaVersion]) == Self.backupSchemaVersion,
+           Self.settingsBackupIsUnchanged(
+               existingValues: existingPayload?.values,
+               existingIncludesSensitiveValues: existingPayload?.includesSensitiveValues,
+               values: settingsValues.values,
+               includesSensitiveValues: settingsValues.includedSensitiveSettings
+           ) {
+            return (true, settingsValues.includedSensitiveSettings)
+        }
+
         record[Self.fieldSettingsPayload] = payloadData
         record[Self.fieldSettingsIncludesSensitive] = payload.includesSensitiveValues
         record[Self.fieldSettingsSchemaVersion] = Self.backupSchemaVersion
@@ -9006,6 +10014,25 @@ extension iCloudStorageManager {
 
         try await saveBackupRecord(record)
         return (true, payload.includesSensitiveValues)
+    }
+
+    /// Whether the cloud already holds exactly these settings.
+    ///
+    /// Compares the settings themselves and nothing else. `createdAt` and
+    /// `sourcePlatform` are deliberately excluded: the first changes on every run,
+    /// and the second would make two devices with identical settings overwrite each
+    /// other forever just for having different platforms.
+    /// Takes the decoded fields rather than the payload type, which is file-private,
+    /// so the rule stays a pure function the tests can drive.
+    static func settingsBackupIsUnchanged(
+        existingValues: [String: Data]?,
+        existingIncludesSensitiveValues: Bool?,
+        values: [String: Data],
+        includesSensitiveValues: Bool
+    ) -> Bool {
+        guard let existingValues, let existingIncludesSensitiveValues else { return false }
+        return existingIncludesSensitiveValues == includesSensitiveValues
+            && existingValues == values
     }
 
     private func restoreSettingsFromiCloud() async throws -> (restored: Bool, includedSensitiveSettings: Bool) {
@@ -9246,10 +10273,10 @@ extension CKError {
 
     /// Debug method to check current Core Data state
     @MainActor
-    func debugCoreDataState(appCoordinator: AppDataCoordinator) {
+    func debugCoreDataState(appCoordinator: AppDataCoordinator) throws {
         // Debug logging removed - function kept for potential future use
-        _ = appCoordinator.coreDataManager.getAllRecordings()
-        _ = appCoordinator.coreDataManager.getAllSummaries()
+        _ = try appCoordinator.coreDataManager.getAllRecordings()
+        _ = try appCoordinator.coreDataManager.getAllSummaries()
     }
 
 }

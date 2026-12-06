@@ -179,7 +179,7 @@ final class EnhancedFileManager: ObservableObject {
 
     // MARK: - Coordinator Setup
 
-    func setCoordinator(_ coordinator: AppDataCoordinator) {
+    func setCoordinator(_ coordinator: AppDataCoordinator?) {
         self.appCoordinator = coordinator
     }
 
@@ -215,179 +215,80 @@ final class EnhancedFileManager: ObservableObject {
         }
     }
 
-    func refreshRelationships(for url: URL) async {
-        // Normalize the URL first to ensure consistent handling
+    func refreshRelationships(for url: URL) async throws {
+        try appCoordinator?.syncRecordingURLs()
         let normalizedURL = normalizeURL(url)
-        let recordingExists = FileManager.default.fileExists(atPath: normalizedURL.path)
-
-        let transcriptExists = await MainActor.run {
-            guard let appCoordinator = appCoordinator else { return false }
-
-            // Sync URLs first to ensure they're up to date
-            appCoordinator.syncRecordingURLs()
-
-            // Use the improved getRecording method that handles renamed files
-            let coreDataRecording = appCoordinator.getRecording(url: normalizedURL)
-
-            guard let recording = coreDataRecording,
-                  let recordingId = recording.id else { return false }
-            return appCoordinator.getTranscript(for: recordingId) != nil
-        }
-
-        let summaryExists = await MainActor.run {
-            guard let appCoordinator = appCoordinator else { return false }
-
-            // Sync URLs first to ensure they're up to date
-            appCoordinator.syncRecordingURLs()
-
-            // Use the improved getRecording method that handles renamed files
-            let coreDataRecording = appCoordinator.getRecording(url: normalizedURL)
-
-            guard let recording = coreDataRecording,
-                  let recordingId = recording.id else { return false }
-            return appCoordinator.getSummary(for: recordingId) != nil
-        }
-
-        let recordingMetadata = await MainActor.run { () -> (date: Date?, iCloudSyncEligible: Bool)? in
-            guard let appCoordinator,
-                  let recording = appCoordinator.getRecording(url: normalizedURL) else {
-                return nil
-            }
-            let iCloudSyncEligible = SummaryManager.shared.getiCloudManager().isEnabled
-                && !recording.isCloudSyncDisabled
-            return (recording.recordingDate, iCloudSyncEligible)
-        }
-
-        let recordingName = normalizedURL.deletingPathExtension().lastPathComponent
-        let recordingDate = recordingMetadata?.date ?? getRecordingDate(for: normalizedURL)
-        let iCloudSyncEligible = recordingMetadata?.iCloudSyncEligible ?? false
-
-        // Only create relationships if we have some data to work with
-        // or if the recording actually exists
-        if recordingExists || transcriptExists || summaryExists {
-            let relationships = FileRelationships(
-                recordingURL: recordingExists ? normalizedURL : nil,
-                recordingName: recordingName,
-                recordingDate: recordingDate,
-                transcriptExists: transcriptExists,
-                summaryExists: summaryExists,
-                iCloudSyncEligible: iCloudSyncEligible
-            )
-
-            await updateFileRelationships(for: normalizedURL, relationships: relationships)
-        } else {
-            // If nothing exists for this URL, remove it from relationships
-            await MainActor.run {
-                _ = fileRelationships.removeValue(forKey: normalizedURL)
-                saveFileRelationships()
-            }
-            AppLog.shared.fileManagement("Cleaned up non-existent file relationship for: \(normalizedURL.lastPathComponent)")
-        }
+        // One URL, so the snapshot is scoped to it rather than the whole library.
+        let store = try makeRelationshipStoreSnapshot(for: [normalizedURL])
+        let relationship = makeRelationship(for: normalizedURL, store: store)
+        fileRelationships[normalizedURL] = relationship
+        saveFileRelationships()
     }
 
     func refreshAllRelationships() {
         Task {
-            // Sync URLs first to ensure they're up to date
-            await MainActor.run {
-                if let coordinator = appCoordinator {
-                    coordinator.syncRecordingURLs()
-                }
-            }
-
-            // Get all known recording URLs from various sources
-            var allURLs = Set<URL>()
-
-            // First, scan the documents directory for actual audio files
-            if let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                do {
-                    let fileURLs = try FileManager.default.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: [.creationDateKey], options: [])
-                    let audioFiles = fileURLs.filter { url in
-                        let fileExtension = url.pathExtension.lowercased()
-                        return fileExtension == "m4a" || fileExtension == "mp3" || fileExtension == "wav" || fileExtension == "aac"
-                    }
-                    // Normalize all URLs before adding to the set
-                    let normalizedAudioFiles = audioFiles.map { normalizeURL($0) }
-                    allURLs.formUnion(normalizedAudioFiles)
-                    AppLog.shared.fileManagement("Found \(audioFiles.count) audio files in documents directory")
-                } catch {
-                    AppLog.shared.fileManagement("Error scanning documents directory: \(error)", level: .error)
-                }
-            }
-
-            // Add URLs from existing relationships (but only if they actually exist)
-            // Normalize URLs to detect and merge duplicates
-            var removedFiles: [String] = []
-            var migratedCount = 0
-
-            for url in fileRelationships.keys {
-                let normalizedURL = normalizeURL(url)
-                if FileManager.default.fileExists(atPath: normalizedURL.path) {
-                    allURLs.insert(normalizedURL)
-                    // If the key was not normalized, migrate it to the normalized version
-                    if url != normalizedURL {
-                        await MainActor.run {
-                            if let relationships = fileRelationships.removeValue(forKey: url) {
-                                fileRelationships[normalizedURL] = relationships
-                            }
-                        }
-                        migratedCount += 1
-                    }
-                } else {
-                    removedFiles.append(normalizedURL.lastPathComponent)
-                    await MainActor.run {
-                        _ = fileRelationships.removeValue(forKey: url)
-                        // Also remove normalized version if it exists
-                        _ = fileRelationships.removeValue(forKey: normalizedURL)
-                    }
-                }
-            }
-
-            // Batch log cleanup results
-            if !removedFiles.isEmpty {
-                let uniqueRemoved = Set(removedFiles)
-                let duplicateCount = removedFiles.count - uniqueRemoved.count
-
-                if duplicateCount > 0 {
-                    AppLog.shared.fileManagement("Removed \(removedFiles.count) non-existent file relationships (\(uniqueRemoved.count) unique files, \(duplicateCount) duplicates)")
-                } else {
-                    AppLog.shared.fileManagement("Removed \(removedFiles.count) non-existent file relationships")
-                }
-
-                // Only log individual files if there are 5 or fewer (for debugging)
-                if removedFiles.count <= 5 {
-                    for filename in removedFiles.sorted() {
-                        AppLog.shared.fileManagement("  - \(filename)", level: .debug)
-                    }
-                }
-            }
-
-            if migratedCount > 0 {
-                AppLog.shared.fileManagement("Migrated \(migratedCount) relationships to normalized URLs")
-            }
-
-            // Add URLs from coordinator (but only if they actually exist)
-            if let coordinator = appCoordinator {
-                let recordings = coordinator.getAllRecordingsWithData()
-                for recordingData in recordings {
-                    if let urlString = recordingData.recording.recordingURL,
-                       let url = URL(string: urlString) {
-                        let normalizedURL = normalizeURL(url)
-                        if FileManager.default.fileExists(atPath: normalizedURL.path) {
-                            allURLs.insert(normalizedURL)
-                        }
-                    }
-                }
-            }
-
-            // Refresh relationships for all URLs (they're already normalized)
-            for url in allURLs {
-                await refreshRelationships(for: url)
-            }
-
-            await MainActor.run {
-                saveFileRelationships()
+            do {
+                try refreshAllRelationshipsFromStore()
+            } catch {
+                AppLog.shared.fileManagement(
+                    "Relationship refresh withheld: \(error.localizedDescription)", level: .error
+                )
             }
         }
+    }
+
+    /// Stage the entire refresh before publishing or saving relationship changes.
+    ///
+    /// Everything the loop needs is read once, up front. Each iteration used to
+    /// resolve its URL against a fresh read of every recording and then fetch
+    /// *every* transcript and *every* summary to answer two existence questions —
+    /// so a library of ninety-odd audio files paid roughly two hundred and eighty
+    /// full-table reads, with a relationship fault per row, on every visit to the
+    /// Summaries tab. v2.5 asked the same two questions with an indexed
+    /// single-row predicate per URL; this restores that cost profile while keeping
+    /// the staged-then-published update the rewrite was after.
+    func refreshAllRelationshipsFromStore() throws {
+        try appCoordinator?.syncRecordingURLs()
+        let urls = try relationshipURLs()
+        let store = try makeRelationshipStoreSnapshot(for: Array(urls))
+        var updated: [URL: FileRelationships] = [:]
+        for url in urls {
+            updated[url] = makeRelationship(for: url, store: store)
+        }
+        fileRelationships = updated
+        saveFileRelationships()
+    }
+
+    /// The whole-store reads the relationship loop depends on, taken once.
+    private struct RelationshipStoreSnapshot {
+        var recordingsByURL: [URL: RecordingEntry] = [:]
+        var recordingIDsWithTranscript: Set<UUID> = []
+        var recordingIDsWithSummary: Set<UUID> = []
+        var iCloudEnabled = false
+    }
+
+    private func makeRelationshipStoreSnapshot(
+        for urls: [URL]
+    ) throws -> RelationshipStoreSnapshot {
+        var snapshot = RelationshipStoreSnapshot()
+        guard let coordinator = appCoordinator else { return snapshot }
+        let manager = coordinator.coreDataManager
+
+        snapshot.recordingsByURL = try manager.fetchRecordings(urls: urls)
+        // Both reads complete before anything is published, which is the property
+        // the per-URL version was protecting.
+        let transcripts = try manager.getAllTranscripts()
+        let summaries = try manager.getAllSummaries()
+        // The `recording?.id` fallback faults a related object, so it is resolved
+        // once per row here rather than once per row per URL.
+        snapshot.recordingIDsWithTranscript = Set(
+            transcripts.compactMap { $0.recordingId ?? $0.recording?.id }
+        )
+        snapshot.recordingIDsWithSummary = Set(
+            summaries.compactMap { $0.recordingId ?? $0.recording?.id }
+        )
+        snapshot.iCloudEnabled = SummaryManager.shared.getiCloudManager().isEnabled
+        return snapshot
     }
 
     // MARK: - Selective Deletion
@@ -398,66 +299,68 @@ final class EnhancedFileManager: ObservableObject {
             throw FileManagementError.relationshipNotFound
         }
 
-        // Get the recording ID from the coordinator
-        guard let appCoordinator = appCoordinator,
-              let recordingEntry = appCoordinator.getRecording(url: normalizedURL),
-              let recordingId = recordingEntry.id else {
+        guard let appCoordinator = appCoordinator else {
             throw FileManagementError.relationshipNotFound
+        }
+
+        // A relationship with no resolvable recording row is the tail of an
+        // earlier attempt whose metadata delete committed and whose post-commit
+        // filesystem step then failed. `fetchRecording(url:)` throws on a store
+        // read failure, so nil here means the row is genuinely gone, not that the
+        // lookup broke. Refusing that retry was a dead end: the row it needs can
+        // never come back, so the orphaned audio could not be removed through
+        // this path at all while relationship refresh kept rediscovering it.
+        // Finish the cleanup instead.
+        guard let recordingEntry = try appCoordinator.coreDataManager.fetchRecording(url: normalizedURL),
+              let recordingId = recordingEntry.id else {
+            // Do not let a stale cache decide here. `hasRecording` short-circuits
+            // the helper, so a relationship that went out of date while audio is
+            // still on disk would silently skip the deletion and strand the file.
+            // A file present at this URL with no row is an orphan by definition.
+            let ownsRetainedAudio = relationships.hasRecording
+                || FileManager.default.fileExists(atPath: normalizedURL.path)
+            try deleteAudioAndSidecars(at: normalizedURL, hasRecording: ownsRetainedAudio)
+            await MainActor.run {
+                _ = fileRelationships.removeValue(forKey: normalizedURL)
+                saveFileRelationships()
+            }
+            AppLog.shared.fileManagement(
+                "Completed a previously interrupted post-commit cleanup for \(normalizedURL.lastPathComponent)"
+            )
+            return
         }
 
         // Stop any playback if this recording is currently playing
         // Note: This would need to be coordinated with the AudioRecorderViewModel
 
-        // Delete the audio file if it exists
-        if relationships.hasRecording {
-            do {
-                try FileManager.default.removeItem(at: normalizedURL)
-                AppLog.shared.fileManagement("Deleted audio file: \(normalizedURL.lastPathComponent)")
-            } catch {
-                if error.isThumbnailGenerationError {
-                    AppLog.shared.fileManagement("Thumbnail generation warning during file deletion: \(error.localizedDescription)", level: .debug)
-                    // Continue with deletion even if thumbnail generation fails
-                } else {
-                    throw error
-                }
-            }
-
-            // Delete associated sidecar files if they exist
-            for ext in ["location", "recordingmeta"] {
-                let sidecarURL = normalizedURL.deletingPathExtension().appendingPathExtension(ext)
-                if FileManager.default.fileExists(atPath: sidecarURL.path) {
-                    do {
-                        try FileManager.default.removeItem(at: sidecarURL)
-                        AppLog.shared.fileManagement("Deleted \(ext) file: \(sidecarURL.lastPathComponent)")
-                    } catch {
-                        if error.isThumbnailGenerationError {
-                            AppLog.shared.fileManagement("Thumbnail generation warning during \(ext) file deletion: \(error.localizedDescription)", level: .debug)
-                        } else {
-                            throw error
-                        }
-                    }
-                }
-            }
-        }
-
         // Handle selective deletion based on preserveSummary parameter
         if preserveSummary && relationships.summaryExists {
             // Preserve summary: remove audio + transcript, keep the recording entry to anchor the summary in UI
 
+            // Read the summary before deleting the transcript. A failed summary
+            // lookup must stop this mutation with all related rows intact.
+            let summary = try appCoordinator.coreDataManager.fetchSummary(for: recordingId)
+
             // Delete transcript if present
-            if let transcript = appCoordinator.coreDataManager.getTranscript(for: recordingId) {
+            if let transcript = try appCoordinator.coreDataManager.fetchTranscript(for: recordingId) {
                 guard let transcriptId = transcript.id else {
                     throw FileManagementError.deletionFailed("Transcript persistence is missing its identifier")
                 }
                 try await appCoordinator.deleteTranscript(id: transcriptId)
-                guard appCoordinator.coreDataManager.getTranscript(for: recordingId) == nil else {
+                guard try appCoordinator.coreDataManager.fetchTranscript(for: recordingId) == nil else {
                     throw FileManagementError.deletionFailed("Transcript persistence still contains the deleted entry")
                 }
                 AppLog.shared.fileManagement("Deleted transcript for recording")
             }
 
             // Keep summary linked to the recording; ensure IDs/relationships are consistent
-            if let summary = appCoordinator.coreDataManager.getSummary(for: recordingId) {
+            let previousRecordingURL = recordingEntry.recordingURL
+            let previousRecordingLastModified = recordingEntry.lastModified
+            let previousSummaryRecording = summary?.recording
+            let previousSummaryRecordingID = summary?.recordingId
+            let previousSummaryTranscript = summary?.transcript
+            let previousSummaryTranscriptID = summary?.transcriptId
+            if let summary {
                 summary.recording = recordingEntry
                 summary.recordingId = recordingId
                 summary.transcript = nil
@@ -470,11 +373,36 @@ final class EnhancedFileManager: ObservableObject {
 
             // Persist changes
             do {
-                try appCoordinator.coreDataManager.saveContext()
+                try appCoordinator.coreDataManager.saveContext(operation: "recording audio removal")
+            } catch {
+                // `saveContext` intentionally leaves failed edits staged for a
+                // retry. Restore only the fields owned by this operation so an
+                // unrelated pending edit remains intact without being committed
+                // accidentally by a later save.
+                recordingEntry.recordingURL = previousRecordingURL
+                recordingEntry.lastModified = previousRecordingLastModified
+                if let summary {
+                    summary.recording = previousSummaryRecording
+                    summary.recordingId = previousSummaryRecordingID
+                    summary.transcript = previousSummaryTranscript
+                    summary.transcriptId = previousSummaryTranscriptID
+                }
+                AppLog.shared.logError(error, "Error saving preservation changes", category: .fileManagement)
+                throw FileManagementError.persistenceError(error.localizedDescription)
+            }
+
+            do {
+                // The metadata unlink is durable; only now release the owned
+                // source and sidecars. If cleanup fails, the committed metadata
+                // remains deleted and the relationship cache stays available for
+                // a retry of this post-commit filesystem step.
+                try deleteAudioAndSidecars(at: normalizedURL, hasRecording: relationships.hasRecording)
                 AppLog.shared.fileManagement("Preserved summary (kept recording entry, removed transcript)")
             } catch {
-                AppLog.shared.fileManagement("Error saving preservation changes: \(error)", level: .error)
-                throw FileManagementError.persistenceError(error.localizedDescription)
+                AppLog.shared.logError(
+                    error, "Saved preservation changes but could not remove audio", category: .fileManagement
+                )
+                throw FileManagementError.deletionFailed(error.localizedDescription)
             }
 
             // Update relationships to reflect that only summary remains
@@ -489,10 +417,11 @@ final class EnhancedFileManager: ObservableObject {
             await updateFileRelationships(for: normalizedURL, relationships: updatedRelationships)
         } else {
             // Delete everything (recording, transcript, and summary)
-            appCoordinator.deleteRecording(id: recordingId)
-            guard appCoordinator.getRecording(id: recordingId) == nil else {
+            try appCoordinator.deleteRecording(id: recordingId)
+            guard try appCoordinator.coreDataManager.fetchRecording(id: recordingId) == nil else {
                 throw FileManagementError.deletionFailed("Recording persistence still contains the deleted entry")
             }
+            try deleteAudioAndSidecars(at: normalizedURL, hasRecording: relationships.hasRecording)
             AppLog.shared.fileManagement("Deleted recording, transcript, and summary")
 
             // Remove the relationship entirely
@@ -503,6 +432,40 @@ final class EnhancedFileManager: ObservableObject {
         }
 
         AppLog.shared.fileManagement("Recording deletion completed")
+    }
+
+    private func deleteAudioAndSidecars(at url: URL, hasRecording: Bool) throws {
+        guard hasRecording else { return }
+
+        // Every removal below is skipped when its target is already gone, so the
+        // whole helper is safe to run again. Without that on the main file, a
+        // first attempt that removed the audio and then failed on a sidecar could
+        // never be finished: the retry threw fileNoSuchFile here before reaching
+        // the sidecar that actually needed removing, leaving it and the
+        // relationship entry stuck for good.
+        for target in [url] + Self.sidecarURLs(for: url) {
+            guard FileManager.default.fileExists(atPath: target.path) else { continue }
+            do {
+                try FileManager.default.removeItem(at: target)
+                AppLog.shared.fileManagement("Deleted file: \(LogPrivacy.describe(target.lastPathComponent))")
+            } catch {
+                if error.isThumbnailGenerationError {
+                    AppLog.shared.fileManagement(
+                        "Thumbnail generation warning during deletion of \(target.lastPathComponent): "
+                            + "\(error.localizedDescription)",
+                        level: .debug
+                    )
+                } else {
+                    throw error
+                }
+            }
+        }
+    }
+
+    private static func sidecarURLs(for url: URL) -> [URL] {
+        ["location", "recordingmeta"].map {
+            url.deletingPathExtension().appendingPathExtension($0)
+        }
     }
 
     // MARK: - Query Methods
@@ -534,7 +497,10 @@ final class EnhancedFileManager: ObservableObject {
     private func getRecordingDate(for url: URL) -> Date {
         // Check if file exists before trying to get its creation date
         guard FileManager.default.fileExists(atPath: url.path) else {
-            AppLog.shared.fileManagement("File does not exist, using current date for: \(url.lastPathComponent)", level: .debug)
+            AppLog.shared.fileManagement(
+                "File does not exist, using current date for: \(LogPrivacy.fileReference(url.lastPathComponent))",
+                level: .debug
+            )
             return Date()
         }
 
@@ -542,7 +508,11 @@ final class EnhancedFileManager: ObservableObject {
             let resourceValues = try url.resourceValues(forKeys: [.creationDateKey])
             return resourceValues.creationDate ?? Date()
         } catch {
-            AppLog.shared.fileManagement("Error getting creation date for \(url.lastPathComponent): \(error)", level: .error)
+            AppLog.shared.logError(
+                error,
+                "Error getting creation date for \(LogPrivacy.fileReference(url.lastPathComponent))",
+                category: .fileManagement
+            )
             return Date()
         }
     }
@@ -561,7 +531,7 @@ final class EnhancedFileManager: ObservableObject {
             let data = try JSONEncoder().encode(fileRelationships)
             try data.write(to: relationshipsURL)
         } catch {
-            AppLog.shared.fileManagement("Error saving file relationships: \(error)", level: .error)
+            AppLog.shared.logError(error, "Error saving file relationships", category: .fileManagement)
         }
     }
 
@@ -609,7 +579,7 @@ final class EnhancedFileManager: ObservableObject {
                 AppLog.shared.fileManagement("Normalized \(duplicateCount) duplicate URL entries when loading file relationships")
             }
         } catch {
-            AppLog.shared.fileManagement("Error loading file relationships: \(error)", level: .error)
+            AppLog.shared.logError(error, "Error loading file relationships", category: .fileManagement)
             fileRelationships = [:]
         }
     }
@@ -617,6 +587,54 @@ final class EnhancedFileManager: ObservableObject {
 }
 
 // MARK: - Error Types
+
+extension EnhancedFileManager {
+    private func relationshipURLs() throws -> Set<URL> {
+        var urls = Set(fileRelationships.keys.map { normalizeURL($0) })
+        if let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let files = try FileManager.default.contentsOfDirectory(
+                at: documentsURL, includingPropertiesForKeys: nil
+            )
+            let audioExtensions: Set<String> = ["m4a", "mp3", "wav", "aac"]
+            urls.formUnion(files.filter { audioExtensions.contains($0.pathExtension.lowercased()) }
+                .map { normalizeURL($0) })
+        }
+        if let coordinator = appCoordinator {
+            for recording in try coordinator.coreDataManager.getAllRecordings() {
+                if let url = coordinator.getStoredURL(for: recording) {
+                    urls.insert(normalizeURL(url))
+                }
+            }
+        }
+        return urls
+    }
+
+    private func makeRelationship(
+        for url: URL,
+        store: RelationshipStoreSnapshot
+    ) -> FileRelationships? {
+        let recordingExists = FileManager.default.fileExists(atPath: url.path)
+        var transcriptExists = false
+        var summaryExists = false
+        var recordingDate: Date?
+        var cloudEligible = false
+        if let recording = store.recordingsByURL[url], let id = recording.id {
+            transcriptExists = store.recordingIDsWithTranscript.contains(id)
+            summaryExists = store.recordingIDsWithSummary.contains(id)
+            recordingDate = recording.recordingDate
+            cloudEligible = store.iCloudEnabled && !recording.isCloudSyncDisabled
+        }
+        guard recordingExists || transcriptExists || summaryExists else { return nil }
+        return FileRelationships(
+            recordingURL: recordingExists ? url : nil,
+            recordingName: url.deletingPathExtension().lastPathComponent,
+            recordingDate: recordingDate ?? getRecordingDate(for: url),
+            transcriptExists: transcriptExists,
+            summaryExists: summaryExists,
+            iCloudSyncEligible: cloudEligible
+        )
+    }
+}
 
 enum FileManagementError: Error, LocalizedError {
     case relationshipNotFound

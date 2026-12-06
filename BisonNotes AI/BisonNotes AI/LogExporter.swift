@@ -8,6 +8,7 @@
 
 import Foundation
 import OSLog
+import CoreData
 #if canImport(UIKit)
 import UIKit
 #else
@@ -83,6 +84,9 @@ struct LogExporter {
         }
 
         // ── Section 2: Persistent Breadcrumb Buffer (survives crashes) ──
+        // Age out old lines first: appends only trim once a file is over its
+        // byte ceiling, so a quiet log could otherwise carry months of history.
+        AppLog.shared.enforcePersistentLogBudgets(waitUntilDone: true)
         let breadcrumbLog = AppLog.shared.persistedBreadcrumbLog()
         if !breadcrumbLog.isEmpty {
             let breadcrumbLines = breadcrumbLog.components(separatedBy: "\n").filter { !$0.isEmpty }
@@ -97,16 +101,12 @@ struct LogExporter {
         }
 
         // ── Section 4: MetricKit Crash/Hang Diagnostics ──
-        let metricKitURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("metrickit_diagnostics.json")
-        if let data = try? Data(contentsOf: metricKitURL),
-           let json = try? JSONSerialization.jsonObject(with: data),
-           let prettyData = try? JSONSerialization.data(withJSONObject: json, options: .prettyPrinted),
-           let prettyString = String(data: prettyData, encoding: .utf8) {
-            sections.append("\n" + sectionHeader("METRICKIT CRASH/HANG DIAGNOSTICS") + "\n" + prettyString)
-        } else {
-            sections.append("\n" + sectionHeader("METRICKIT CRASH/HANG DIAGNOSTICS") + "\nNo MetricKit diagnostics available yet. iOS may deliver crash and hang payloads on a later launch.")
-        }
+        // Compact, one entry per line, last 14 days; loading also prunes the file.
+        let metricKitEntries = MetricKitDiagnosticStore.loadRetained(at: MetricKitDiagnosticStore.defaultURL)
+        sections.append(
+            "\n" + sectionHeader("METRICKIT DIAGNOSTICS (\(metricKitEntries.count) entries)") + "\n"
+                + MetricKitDiagnosticStore.exportText(metricKitEntries)
+        )
 
         // ── Section 5: Recording Recovery Inventory ──
         sections.append(
@@ -114,8 +114,18 @@ struct LogExporter {
             RecordingRecoveryStore.diagnosticInventory()
         )
 
+        // ── Section 6: Daily disk-write metrics (MetricKit) ──
+        sections.append(
+            "\n" + sectionHeader("DISK WRITE METRICS (MetricKit, one line per day)") + "\n" +
+            DiskWriteMetricsLog.exportText()
+        )
+
         // ── Write to file ──
-        let text = sections.joined(separator: "\n")
+        // Scrub known names and older messages carrying names/files/coordinates.
+        // Older entries must also be safe when their recording was renamed or
+        // deleted, or the database is unavailable. See `LogPrivacy`.
+        let redactionTerms = await MainActor.run { Self.userContentRedactionTerms() }
+        let text = LogPrivacy.redacting(redactionTerms, in: sections.joined(separator: "\n"))
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withFullDate, .withTime, .withColonSeparatorInTime]
@@ -134,6 +144,36 @@ struct LogExporter {
 
     /// Name of a diagnostic export, used here and by `TemporaryFileCleanupService`
     /// for the exports a crash leaves behind between runs.
+    /// Every recording name, recording file name and AI-generated summary title
+    /// in the library. Empty when storage is unavailable, so a broken store
+    /// never blocks a support export.
+    @MainActor
+    static func userContentRedactionTerms() -> [String] {
+        let persistence = PersistenceController.shared
+        guard persistence.storeState.isOperational else { return [] }
+        let context = persistence.container.viewContext
+        var terms: [String] = []
+
+        if let recordings = try? context.fetch(RecordingEntry.fetchRequest()) {
+            for recording in recordings {
+                if let name = recording.recordingName { terms.append(name) }
+                if let url = recording.recordingURL {
+                    let fileName = (url as NSString).lastPathComponent
+                    terms.append(fileName)
+                    terms.append((fileName as NSString).deletingPathExtension)
+                }
+            }
+        }
+        if let summaries = try? context.fetch(SummaryEntry.fetchRequest()) {
+            for summary in summaries {
+                guard let titlesJSON = summary.titles, let data = titlesJSON.data(using: .utf8),
+                      let titles = try? JSONDecoder().decode([TitleItem].self, from: data) else { continue }
+                terms.append(contentsOf: titles.map(\.text))
+            }
+        }
+        return terms
+    }
+
     static let exportFileNamePrefix = "BisonNotes-Logs-"
 
     static func isExportFileName(_ name: String) -> Bool {

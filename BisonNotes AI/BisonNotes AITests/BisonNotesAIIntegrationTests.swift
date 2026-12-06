@@ -34,7 +34,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
         let audioURL = tempDirectory.appendingPathComponent("workflow-recording.m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
 
-        let recordingId = appCoordinator.addRecording(
+        let recordingId = try appCoordinator.addRecording(
             url: audioURL,
             name: "Workflow Recording",
             date: Date(timeIntervalSince1970: 1_770_000_000),
@@ -42,7 +42,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             duration: 60,
             quality: .whisperOptimized
         )
-        let transcriptId = try XCTUnwrap(appCoordinator.addTranscript(
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [
                 TranscriptSegment(speaker: "Speaker 1", text: "Discuss the release checklist.", startTime: 0, endTime: 3)
@@ -51,7 +51,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             processingTime: 0.2,
             confidence: 0.95
         ))
-        let summaryId = try XCTUnwrap(appCoordinator.addSummary(
+        let summaryId = try XCTUnwrap(try appCoordinator.addSummary(
             for: recordingId,
             transcriptId: transcriptId,
             summary: "Release checklist discussion with enough detail to be considered a real generated summary.",
@@ -60,6 +60,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             contentType: .meeting,
             aiEngine: "Test",
             aiModel: "fixture",
+            promptTemplate: nil,
             originalLength: 80,
             processingTime: 0.1
         ))
@@ -73,15 +74,80 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
         XCTAssertEqual(complete.summary?.transcriptId, transcriptId)
     }
 
+    /// A summary saved through the workflow keeps the Summary Prompt template
+    /// it was generated with. The workflow used to rebuild the summary from
+    /// loose fields and drop the template, so a Business Meeting summary read
+    /// back as Default.
+    @MainActor
+    func testSavedSummaryKeepsItsPromptTemplate() throws {
+        let audioURL = tempDirectory.appendingPathComponent("template-recording.m4a")
+        try TestHelpers.createMockAudioFile(at: audioURL)
+        let recordingId = try appCoordinator.addRecording(
+            url: audioURL,
+            name: "Template Recording",
+            date: Date(timeIntervalSince1970: 1_770_000_000),
+            fileSize: 1_024,
+            duration: 60,
+            quality: .whisperOptimized
+        )
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
+            for: recordingId,
+            segments: [
+                TranscriptSegment(speaker: "Speaker 1", text: "Decide on the GPU purchase.", startTime: 0, endTime: 3)
+            ],
+            engine: .fluidAudio,
+            processingTime: 0.2,
+            confidence: 0.95
+        ))
+
+        let business = SummaryPromptTemplate(prompt: .originalBusinessMeeting)
+        _ = try XCTUnwrap(try appCoordinator.workflowManager.createSummary(
+            for: recordingId,
+            transcriptId: transcriptId,
+            summary: "Procurement meeting summary with enough detail to be saved as a real summary.",
+            contentType: .meeting,
+            aiEngine: "Test",
+            aiModel: "fixture",
+            promptTemplate: business,
+            originalLength: 80
+        ))
+        XCTAssertEqual(appCoordinator.getCompleteRecordingData(id: recordingId)?.summary?.promptTemplate, business)
+
+        // Regenerating with a custom template replaces it, and the text survives.
+        let custom = SummaryPromptTemplate(id: "custom-decisions", name: "Decisions")
+        _ = try XCTUnwrap(try appCoordinator.workflowManager.createSummary(
+            for: recordingId,
+            transcriptId: transcriptId,
+            summary: "Regenerated procurement summary with enough detail to be saved as a real summary.",
+            aiEngine: "Test",
+            aiModel: "fixture",
+            promptTemplate: custom,
+            originalLength: 80
+        ))
+        XCTAssertEqual(appCoordinator.getCompleteRecordingData(id: recordingId)?.summary?.promptTemplate, custom)
+
+        // Default reads back as nil, the same as a summary from before templates.
+        _ = try XCTUnwrap(try appCoordinator.workflowManager.createSummary(
+            for: recordingId,
+            transcriptId: transcriptId,
+            summary: "Default procurement summary with enough detail to be saved as a real summary.",
+            aiEngine: "Test",
+            aiModel: "fixture",
+            promptTemplate: .standard,
+            originalLength: 80
+        ))
+        XCTAssertNil(appCoordinator.getCompleteRecordingData(id: recordingId)?.summary?.promptTemplate)
+    }
+
     @MainActor
     func testTranscriptReplacementPreservesTranscriptIdAndUpdatesSegments() throws {
         let recordingId = try createRecording(named: "Transcript Replacement")
-        let firstId = try XCTUnwrap(appCoordinator.addTranscript(
+        let firstId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "Old text", startTime: 0, endTime: 1)]
         ))
 
-        let secondId = try XCTUnwrap(appCoordinator.addTranscript(
+        let secondId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "New replacement text", startTime: 0, endTime: 2)],
             engine: .fluidAudio,
@@ -97,23 +163,25 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
     @MainActor
     func testShortSummaryIsRejectedWithoutReplacingExistingSummary() throws {
         let recordingId = try createRecording(named: "Summary Guard")
-        let transcriptId = try XCTUnwrap(appCoordinator.addTranscript(
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "Enough transcript text", startTime: 0, endTime: 2)]
         ))
-        let existingSummaryId = try XCTUnwrap(appCoordinator.addSummary(
+        let existingSummaryId = try XCTUnwrap(try appCoordinator.addSummary(
             for: recordingId,
             transcriptId: transcriptId,
             summary: "This existing summary is long enough to be persisted before a failed regeneration attempt.",
             aiModel: "fixture",
+            promptTemplate: nil,
             originalLength: 60
         ))
 
-        let rejected = appCoordinator.addSummary(
+        let rejected = try appCoordinator.addSummary(
             for: recordingId,
             transcriptId: transcriptId,
             summary: "Too short",
             aiModel: "fixture",
+            promptTemplate: nil,
             originalLength: 9
         )
 
@@ -126,7 +194,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
     func testLegacySummaryMigrationUsesURLFallbackAndIsIdempotent() throws {
         let audioURL = tempDirectory.appendingPathComponent("legacy-summary.m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        let recordingId = appCoordinator.addRecording(
+        let recordingId = try appCoordinator.addRecording(
             url: audioURL,
             name: "Legacy Summary Recording",
             date: Date(timeIntervalSince1970: 1_770_000_000),
@@ -134,7 +202,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             duration: 30,
             quality: .whisperOptimized
         )
-        let transcriptId = try XCTUnwrap(appCoordinator.addTranscript(
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "Legacy transcript", startTime: 0, endTime: 1)]
         ))
@@ -150,6 +218,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             summary: "This legacy summary contains enough content to be migrated safely.",
             aiEngine: "Legacy",
             aiModel: "legacy-fixture",
+            promptTemplate: nil,
             originalLength: 80
         )
         let data = try JSONEncoder().encode([legacySummary])
@@ -167,7 +236,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
         let secondReport = SummaryManager.shared.migrateLegacySummaries(from: data, using: appCoordinator)
         XCTAssertEqual(secondReport.migratedCount, 1)
         XCTAssertTrue(secondReport.didComplete)
-        XCTAssertEqual(appCoordinator.getAllSummaries().count, 1)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().count, 1)
         XCTAssertEqual(appCoordinator.getSummary(for: recordingId)?.id, legacySummary.id)
     }
 
@@ -175,7 +244,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
     func testLegacySummaryMigrationPreservesExistingCoreDataSummary() throws {
         let audioURL = tempDirectory.appendingPathComponent("existing-core-data-summary.m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        let recordingId = appCoordinator.addRecording(
+        let recordingId = try appCoordinator.addRecording(
             url: audioURL,
             name: "Existing Core Data Summary",
             date: Date(timeIntervalSince1970: 1_770_000_000),
@@ -183,15 +252,16 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             duration: 30,
             quality: .whisperOptimized
         )
-        let transcriptId = try XCTUnwrap(appCoordinator.addTranscript(
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "Current transcript", startTime: 0, endTime: 1)]
         ))
-        let existingSummaryId = try XCTUnwrap(appCoordinator.addSummary(
+        let existingSummaryId = try XCTUnwrap(try appCoordinator.addSummary(
             for: recordingId,
             transcriptId: transcriptId,
             summary: "The current Core Data summary must remain authoritative over stale legacy storage.",
             aiModel: "current-fixture",
+            promptTemplate: nil,
             originalLength: 80
         ))
         let legacySummary = EnhancedSummaryData(
@@ -204,6 +274,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             summary: "This stale legacy summary must not replace newer Core Data content.",
             aiEngine: "Legacy",
             aiModel: "legacy-fixture",
+            promptTemplate: nil,
             originalLength: 70,
             generatedAt: Date(timeIntervalSince1970: 1_760_000_000)
         )
@@ -216,7 +287,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
         XCTAssertTrue(report.didComplete)
         XCTAssertEqual(report.migratedCount, 0)
         XCTAssertEqual(report.preservedExistingCount, 1)
-        XCTAssertEqual(appCoordinator.getAllSummaries().count, 1)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().count, 1)
         let persisted = try XCTUnwrap(appCoordinator.getSummary(for: recordingId))
         XCTAssertEqual(persisted.id, existingSummaryId)
         XCTAssertEqual(
@@ -253,7 +324,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
         XCTAssertEqual(report.unresolvedCount, 1)
         XCTAssertNotNil(defaults.data(forKey: SummaryManager.legacySummariesKey))
         XCTAssertNil(defaults.object(forKey: SummaryManager.legacyMigrationVersionKey))
-        XCTAssertEqual(appCoordinator.getAllSummaries().count, 0)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().count, 0)
     }
 
     @MainActor
@@ -262,7 +333,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: defaultsSuiteName) }
         let matchingURL = tempDirectory.appendingPathComponent("matching-summary.m4a")
         try TestHelpers.createMockAudioFile(at: matchingURL)
-        let matchingID = appCoordinator.addRecording(
+        let matchingID = try appCoordinator.addRecording(
             url: matchingURL,
             name: "Matching Summary",
             date: Date(),
@@ -282,7 +353,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
 
         let unresolvedURL = unresolvedSummary.recordingURL
         try TestHelpers.createMockAudioFile(at: unresolvedURL)
-        _ = appCoordinator.addRecording(
+        _ = try appCoordinator.addRecording(
             url: unresolvedURL,
             name: "Unresolved Summary",
             date: Date(),
@@ -302,7 +373,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
     private func createRecording(named name: String) throws -> UUID {
         let audioURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        return appCoordinator.addRecording(
+        return try appCoordinator.addRecording(
             url: audioURL,
             name: name,
             date: Date(),
@@ -335,6 +406,7 @@ final class BisonNotesAIIntegrationTests: XCTestCase {
             summary: "This legacy summary contains enough content to be migrated safely.",
             aiEngine: "Legacy",
             aiModel: "legacy-fixture",
+            promptTemplate: nil,
             originalLength: 80
         )
     }

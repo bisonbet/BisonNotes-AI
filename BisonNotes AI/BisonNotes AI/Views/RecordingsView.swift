@@ -15,6 +15,9 @@ struct RecordingsView: View {
     @EnvironmentObject var importManager: FileImportManager
     @EnvironmentObject var transcriptImportManager: TranscriptImportManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @State private var showingFileImporter = false
     @State private var fileImportKind: FileImportKind = .audio
     @StateObject private var webImportManager = WebImportManager()
@@ -234,130 +237,20 @@ struct RecordingsView: View {
 
     var body: some View {
         AdaptiveNavigationWrapper {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Record")
-                                .font(.largeTitle.weight(.bold))
-                                .foregroundColor(.primary)
-
-                            Text("Capture audio, import files, and pick up previous recordings.")
-                                .font(.subheadline)
-                                .foregroundColor(.primary)
-                        }
-
-                        Spacer()
-
-                        Button(action: {
-                            openURL(BisonNotesDocumentation.releaseGuideURL)
-                        }) {
-                            Image(systemName: "questionmark.circle")
-                                .font(.title3)
-                                .frame(width: 40, height: 40)
-                                .background(Color(.secondarySystemGroupedBackground))
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Help")
-                    }
-
-                    VStack(spacing: 18) {
-                        Image("AppLogo")
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 116, height: 116)
-                            .accessibilityHidden(true)
-
-                        VStack(spacing: 6) {
-                            Text("BisonNotes AI")
-                                .font(.title.weight(.bold))
-                                .foregroundColor(.primary)
-
-                            Text("Ready when you are.")
-                                .font(.subheadline)
-                                .foregroundColor(.primary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 18)
-
-                    VStack(spacing: 14) {
-                        if recorderVM.isRecording {
-                            recordingTimerView
-                            recordingControls
-                        } else {
-                            startRecordingButton
-                        }
-
-                        VStack(spacing: 10) {
-                            homeActionButton(
-                                HomeActionConfig(
-                                    title: "View Recordings",
-                                    subtitle: "Browse saved audio",
-                                    systemImage: "list.bullet",
-                                    tint: .accentColor,
-                                    accessibilityIdentifier: BisonNotesAccessibilityID.viewRecordingsButton
-                                )
-                            ) {
-                                presentRecordingsLibrary()
-                            }
-
-                            homeActionButton(
-                                HomeActionConfig(
-                                    title: "Import Audio Files",
-                                    subtitle: "Add audio from Files",
-                                    systemImage: "plus.circle",
-                                    tint: .green,
-                                    accessibilityIdentifier: BisonNotesAccessibilityID.importAudioButton
-                                )
-                            ) {
-                                beginFileImport(.audio)
-                            }
-
-                            homeActionButton(
-                                HomeActionConfig(
-                                    title: "Import From Link",
-                                    subtitle: "Add web audio or captions",
-                                    systemImage: "link.badge.plus",
-                                    tint: .blue,
-                                    accessibilityIdentifier: BisonNotesAccessibilityID.importLinkButton
-                                )
-                            ) {
-                                showingWebImport = true
-                            }
-
-                            // Video import button hidden — feature not yet ready for users
-
-                            homeActionButton(
-                                HomeActionConfig(
-                                    title: "Import Transcripts",
-                                    subtitle: "Add text files",
-                                    systemImage: "doc.text",
-                                    tint: .purple,
-                                    accessibilityIdentifier: BisonNotesAccessibilityID.importTranscriptButton
-                                )
-                            ) {
-                                beginFileImport(.transcript)
-                            }
-                        }
-
-                        if recorderVM.isRecording {
-                            recordingStatusPanel
-                        }
-                    }
-                    .padding(18)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 22))
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 18)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 620)
-                .frame(maxWidth: .infinity)
-            }
+            recordContent
             .scrollIndicators(.hidden)
             .background(Color(.systemGroupedBackground))
+            #if os(iOS)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: {
+                        openURL(BisonNotesDocumentation.releaseGuideURL)
+                    }) {
+                        Label("Help", systemImage: "questionmark.circle")
+                    }
+                }
+            }
+            #endif
             .fileImporter(
                 isPresented: $showingFileImporter,
                 allowedContentTypes: fileImportContentTypes,
@@ -433,7 +326,241 @@ struct RecordingsView: View {
 #endif
     }
 
-    private var recordingStatusPanel: some View {
+    // MARK: - Layout
+
+    /// On iOS 27.1 the controls sit beside the live transcript and the library
+    /// and import actions (`SideBySideArrangement`), either side of iPhone Duo's
+    /// fold. Without room beside them the primary shows the original single
+    /// column, so nothing is out of reach. Earlier systems and macOS keep the
+    /// single column.
+    @ViewBuilder
+    private var recordContent: some View {
+        #if os(iOS)
+        if #available(iOS 27.1, *) {
+            SideBySideArrangement { layout in
+                switch layout {
+                case .single:
+                    stackedRecordContent
+                case .sideBySide:
+                    splitPrimaryColumn(showsHero: showsHero)
+                case .topAndBottom:
+                    // Laptop pose: Start Recording on the top half, above the
+                    // fold; the library and imports below it. Half a screen has
+                    // no room for the logo.
+                    splitPrimaryColumn(showsHero: false)
+                }
+            } secondary: {
+                splitSecondaryColumn
+            }
+        } else {
+            stackedRecordContent
+        }
+        #else
+        stackedRecordContent
+        #endif
+    }
+
+    private func splitPrimaryColumn(showsHero: Bool) -> some View {
+        recordColumn(spacing: 22) {
+            recordHeader(showsSubtitle: showsHero)
+            if showsHero {
+                recordHero
+            }
+            recordCard {
+                recordingButtons
+                if recorderVM.isRecording {
+                    recordingStatusPanel(includingLiveTranscript: false)
+                }
+            }
+        }
+    }
+
+    private var splitSecondaryColumn: some View {
+        recordColumn(spacing: 18) {
+            if recorderVM.isRecording {
+                liveTranscriptPanel(lineLimit: nil)
+            }
+            recordCard {
+                homeActionButtons
+            }
+        }
+    }
+
+    /// The single column every system before iOS 27.1 shows.
+    private var stackedRecordContent: some View {
+        recordColumn(spacing: 22) {
+            recordHeader(showsSubtitle: showsHero)
+            if showsHero {
+                recordHero
+            }
+            recordCard {
+                recordingButtons
+                homeActionButtons
+                if recorderVM.isRecording {
+                    recordingStatusPanel(includingLiveTranscript: true)
+                }
+            }
+        }
+    }
+
+    /// One scrolling column of the Record screen: the whole screen, or one
+    /// side of a split.
+    private func recordColumn<Content: View>(spacing: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: spacing) {
+                content()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 620)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private func recordCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 14) {
+            content()
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 22))
+    }
+
+    /// Short and wide — iPhone Duo's outer display in landscape, an iPhone on
+    /// its side — has no room for the logo above the record button.
+    private var showsHero: Bool {
+        #if os(iOS)
+        verticalSizeClass != .compact
+        #else
+        true
+        #endif
+    }
+
+    /// The subtitle goes wherever the logo goes: a column with no room for
+    /// one has no room for the other.
+    private func recordHeader(showsSubtitle: Bool) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Record")
+                    .font(.largeTitle.weight(.bold))
+                    .foregroundColor(.primary)
+
+                if showsSubtitle {
+                    Text("Capture audio, import files, and pick up previous recordings.")
+                        .font(.subheadline)
+                        .foregroundColor(.primary)
+                }
+            }
+
+            Spacer()
+
+            // On iOS Help is a toolbar item, so iPhone Duo can move
+            // it into its vertical bar.
+            #if os(macOS)
+            Button(action: {
+                openURL(BisonNotesDocumentation.releaseGuideURL)
+            }) {
+                Image(systemName: "questionmark.circle")
+                    .font(.title3)
+                    .frame(width: 40, height: 40)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Help")
+            #endif
+        }
+    }
+
+    private var recordHero: some View {
+        VStack(spacing: 18) {
+            Image("AppLogo")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 116, height: 116)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text("BisonNotes AI")
+                    .font(.title.weight(.bold))
+                    .foregroundColor(.primary)
+
+                Text("Ready when you are.")
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
+    }
+
+    @ViewBuilder
+    private var recordingButtons: some View {
+        if recorderVM.isRecording {
+            recordingTimerView
+            recordingControls
+        } else {
+            startRecordingButton
+        }
+    }
+
+    private var homeActionButtons: some View {
+        VStack(spacing: 10) {
+            homeActionButton(
+                HomeActionConfig(
+                    title: "View Recordings",
+                    subtitle: "Browse saved audio",
+                    systemImage: "list.bullet",
+                    tint: .accentColor,
+                    accessibilityIdentifier: BisonNotesAccessibilityID.viewRecordingsButton
+                )
+            ) {
+                presentRecordingsLibrary()
+            }
+
+            homeActionButton(
+                HomeActionConfig(
+                    title: "Import Audio Files",
+                    subtitle: "Add audio from Files",
+                    systemImage: "plus.circle",
+                    tint: .green,
+                    accessibilityIdentifier: BisonNotesAccessibilityID.importAudioButton
+                )
+            ) {
+                beginFileImport(.audio)
+            }
+
+            homeActionButton(
+                HomeActionConfig(
+                    title: "Import From Link",
+                    subtitle: "Add web audio or captions",
+                    systemImage: "link.badge.plus",
+                    tint: .bisonActionForeground,
+                    accessibilityIdentifier: BisonNotesAccessibilityID.importLinkButton
+                )
+            ) {
+                showingWebImport = true
+            }
+
+            // Video import button hidden — feature not yet ready for users
+
+            homeActionButton(
+                HomeActionConfig(
+                    title: "Import Transcripts",
+                    subtitle: "Add text files",
+                    systemImage: "doc.text",
+                    tint: .purple,
+                    accessibilityIdentifier: BisonNotesAccessibilityID.importTranscriptButton
+                )
+            ) {
+                beginFileImport(.transcript)
+            }
+        }
+    }
+
+    private func recordingStatusPanel(includingLiveTranscript: Bool) -> some View {
         VStack(spacing: 12) {
             // Phase 5: State-aware status indicator
             HStack(spacing: 8) {
@@ -457,35 +584,43 @@ struct RecordingsView: View {
                     .accessibilityLabel("Background recording enabled")
             }
 
-            // Live transcript display
-            if !recorderVM.liveTranscriptText.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform")
-                            .font(.caption)
-                            .foregroundColor(.accentColor)
-                        Text("Live Transcript")
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .foregroundColor(.accentColor)
-                    }
-                    Text(recorderVM.liveTranscriptText)
-                        .font(.caption)
-                        .foregroundColor(.primary)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(4)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(.tertiarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .accessibilityCard(
-                    label: "Live Transcript",
-                    value: recorderVM.liveTranscriptText,
-                    hint: "Updates as speech is recognized during recording."
-                )
-                .accessibilityIdentifier(BisonNotesAccessibilityID.liveTranscript)
+            // Beside the controls on iOS 27.1, the live transcript has its own
+            // side; in the single column it stays under the status.
+            if includingLiveTranscript {
+                liveTranscriptPanel(lineLimit: 4)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func liveTranscriptPanel(lineLimit: Int?) -> some View {
+        if !recorderVM.liveTranscriptText.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform")
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
+                    Text("Live Transcript")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundColor(.accentColor)
+                }
+                Text(recorderVM.liveTranscriptText)
+                    .font(lineLimit == nil ? .body : .caption)
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(lineLimit)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.tertiarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .accessibilityCard(
+                label: "Live Transcript",
+                value: recorderVM.liveTranscriptText,
+                hint: "Updates as speech is recognized during recording."
+            )
+            .accessibilityIdentifier(BisonNotesAccessibilityID.liveTranscript)
         }
     }
 
@@ -536,7 +671,7 @@ struct RecordingsView: View {
             HStack {
                 Image(systemName: "gear.circle.fill")
                     .font(.title3)
-                    .foregroundColor(.blue)
+                    .foregroundColor(.bisonActionForeground)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Background Processing")
@@ -560,7 +695,7 @@ struct RecordingsView: View {
             .padding()
             .background(
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.blue.opacity(0.1))
+                    .fill(Color.bisonActionForeground.opacity(0.1))
             )
             .padding(.horizontal, 40)
         }
@@ -617,7 +752,7 @@ struct RecordingsView: View {
             case .waitingForUserDecision:
                 // Blue waiting dot
                 Circle()
-                    .fill(Color.blue)
+                    .fill(Color.bisonActionForeground)
                     .frame(width: 12, height: 12)
 
             default:

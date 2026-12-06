@@ -11,9 +11,11 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var recorderVM: AudioRecorderViewModel
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject var appCoordinator: AppDataCoordinator
-    @State private var selectedTab = 0
+    // Scene storage, not @State: the selection must survive iPhone Duo opening
+    // and closing, iPad Split View resizes, and relaunch.
+    @SceneStorage("selectedSection") private var selectedSection: SidebarItem = .record
+    @AppStorage(AppAppearance.alwaysDarkKey) private var alwaysDark = false
     @State private var isInitialized = false
     @State private var initializationError: String?
     @State private var isFirstLaunch = false
@@ -36,7 +38,9 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             Group {
-                if isInitialized {
+                if !appCoordinator.storageState.isOperational {
+                    PersistenceUnavailableView(state: appCoordinator.storageState)
+                } else if isInitialized {
                     if isFirstLaunch {
                         firstLaunchView
                     } else {
@@ -47,15 +51,19 @@ struct ContentView: View {
                 }
             }
 
-            if shouldShowSplash {
+            if shouldShowSplash && appCoordinator.storageState.isOperational {
                 SplashView(isActive: $showSplash)
                     .transition(.opacity)
                     .zIndex(1)
             }
         }
-        .preferredColorScheme(horizontalSizeClass == .compact ? .dark : nil)
+        .preferredColorScheme(AppAppearance.preferredColorScheme(alwaysDark: alwaysDark))
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .onAppear {
+            guard appCoordinator.storageState.isOperational else {
+                showSplash = false
+                return
+            }
             DispatchQueue.main.async {
                 initializeApp()
             }
@@ -82,7 +90,13 @@ struct ContentView: View {
             UserDefaults.standard.set(true, forKey: "hasAskedLocationPermission")
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToRecordTabForImport"))) { _ in
-            selectedTab = 0
+            selectedSection = .record
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NavigateToSection"))) { notification in
+            if let section = notification.object as? String,
+               let item = SidebarItem(navigationName: section) {
+                selectedSection = item
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("UnsupportedFileTypeFromShare"))) { _ in
             showingUnsupportedFileAlert = true
@@ -154,13 +168,17 @@ struct ContentView: View {
     @ViewBuilder
     private var mainContentView: some View {
         Group {
-            if horizontalSizeClass == .compact {
-                tabContentView
-            } else {
-                AdaptiveNavigationView()
-                    .environmentObject(recorderVM)
-                    .environmentObject(appCoordinator)
-            }
+            #if os(macOS)
+            AdaptiveNavigationView()
+                .environmentObject(recorderVM)
+                .environmentObject(appCoordinator)
+            #else
+            // One view tree for every size class. Switching between a TabView and
+            // a NavigationSplitView by size class rebuilt the whole interface each
+            // time iPhone Duo opened or closed, losing the section, navigation and
+            // any open sheet.
+            tabContentView
+            #endif
         }
         .alert("Enable Location Services", isPresented: $showingLocationPermission) {
             Button("Continue") {
@@ -300,55 +318,56 @@ struct ContentView: View {
         }
     }
 
+    #if !os(macOS)
+    /// A tab bar at compact width and a sidebar at regular width, from the same
+    /// view tree, so the selected section and each tab's state carry across.
     private var tabContentView: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $selectedSection) {
+            ForEach(SidebarItem.allCases) { item in
+                Tab(value: item) {
+                    sectionContent(for: item)
+                        .environmentObject(recorderVM)
+                        .environmentObject(appCoordinator)
+                } label: {
+                    Label {
+                        Text(item.rawValue)
+                            .accessibilityIdentifier("bisonnotes.sidebar.\(item.rawValue.lowercased())")
+                    } icon: {
+                        Image(systemName: item.icon)
+                    }
+                }
+            }
+        }
+        // No defaultAdaptableTabBarPlacement(.sidebar): in iPad portrait it
+        // opens the sidebar as an overlay over the content on every launch.
+        .tabViewStyle(.sidebarAdaptable)
+        .tint(Color.bisonActionForeground)
+    }
+
+    @ViewBuilder
+    private func sectionContent(for item: SidebarItem) -> some View {
+        switch item {
+        case .record:
             RecordingsView()
-                .environmentObject(recorderVM)
-                .environmentObject(appCoordinator)
                 .accessibilityIdentifier(BisonNotesAccessibilityID.tabRecord)
-                .tabItem {
-                    Image(systemName: "mic.fill")
-                    Text("Record")
-                }
-                .tag(0)
-
+        case .transcripts:
             TranscriptsView()
-                .environmentObject(recorderVM)
-                .environmentObject(appCoordinator)
                 .accessibilityIdentifier(BisonNotesAccessibilityID.tabTranscripts)
-                .tabItem {
-                    Image(systemName: "text.bubble.fill")
-                    Text("Transcripts")
-                }
-                .tag(1)
-
+        case .summaries:
             SummariesView()
-                .environmentObject(recorderVM)
-                .environmentObject(appCoordinator)
                 .accessibilityIdentifier(BisonNotesAccessibilityID.tabSummaries)
-                .tabItem {
-                    Image(systemName: "doc.text.magnifyingglass")
-                    Text("Summaries")
-                }
-                .tag(2)
-
+        case .settings:
             SimpleSettingsView()
-                .environmentObject(recorderVM)
-                .environmentObject(appCoordinator)
                 .accessibilityIdentifier(BisonNotesAccessibilityID.tabSetup)
-                .tabItem {
-                    Image(systemName: "gearshape.fill")
-                    Text("Setup")
-                }
-                .tag(3)
         }
     }
+    #endif
 
     private var loadingView: some View {
         VStack {
             ProgressView()
                 .scaleEffect(1.5)
-            Text("Loading...")
+            Text(initializationError == nil ? "Loading..." : "Library could not be loaded")
                 .padding(.top)
 
             if let error = initializationError {
@@ -364,6 +383,11 @@ struct ContentView: View {
 
     @MainActor
     private func initializeApp() {
+        guard appCoordinator.storageState.isOperational else {
+            showSplash = false
+            return
+        }
+
         #if DEBUG
         BisonNotesUITestSupport.prepareLaunchDataIfNeeded(appCoordinator: appCoordinator)
         #endif
@@ -378,9 +402,11 @@ struct ContentView: View {
         // Use a longer delay to ensure the app is fully loaded
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             Task { @MainActor in
+                guard appCoordinator.storageState.isOperational else { return }
+
                 do {
                     // Check if Core Data has recordings, if not, trigger migration
-                    let coreDataRecordings = appCoordinator.getAllRecordingsWithData()
+                    let coreDataRecordings = try appCoordinator.getAllRecordingsWithData()
                     if coreDataRecordings.isEmpty {
                         AppLog.shared.log("No recordings found in Core Data, triggering migration...", category: .general)
                         let migrationManager = DataMigrationManager()
@@ -389,14 +415,14 @@ struct ContentView: View {
                     } else {
                         // Core Data has existing recordings
 
-                        appCoordinator.syncRecordingURLs()
+                        try appCoordinator.syncRecordingURLs()
 
                         // Clean up any orphaned records and missing files
-                        let cleanedCount = appCoordinator.cleanupOrphanedRecordings()
-                        let fixedCount = appCoordinator.fixIncompletelyDeletedRecordings()
+                        let cleanedCount = try appCoordinator.cleanupOrphanedRecordings()
+                        let fixedCount = try appCoordinator.fixIncompletelyDeletedRecordings()
 
                         // Also clean up recordings that reference missing files
-                        let missingFileCount = appCoordinator.cleanupRecordingsWithMissingFiles()
+                        let missingFileCount = try appCoordinator.cleanupRecordingsWithMissingFiles()
 
                         let totalCleaned = cleanedCount + fixedCount + missingFileCount
 
@@ -424,6 +450,9 @@ struct ContentView: View {
 
                     // Set up the enhanced file manager with the coordinator
                     EnhancedFileManager.shared.setCoordinator(appCoordinator)
+                    // Queued transcript cleanups read and save through the
+                    // coordinator, so they resume only once it is set.
+                    TranscriptCleanupQueue.shared.start()
 
                     // Add a small delay to ensure everything is properly set up
                     try await Task.sleep(nanoseconds: 200_000_000) // 0.2 seconds
@@ -484,13 +513,21 @@ struct ContentView: View {
                     }
                 } catch {
                     initializationError = error.localizedDescription
-                    isInitialized = true // Still show the app even if there's an error
+                    showSplash = false
+                    isInitialized = false
                 }
             }
         }
     }
 
     private func handleActionButtonLaunchIfNeeded() {
+        guard appCoordinator.storageState.isOperational else {
+            AppLog.shared.coreData(
+                "Action Button recording request retained because local storage is unavailable",
+                level: .fault
+            )
+            return
+        }
         if ActionButtonLaunchManager.consumeRecordingRequest() {
             AppLog.shared.log("Action button recording requested", level: .debug, category: .general)
             if isInitialized {
@@ -506,7 +543,7 @@ struct ContentView: View {
 
     private func triggerActionButtonRecording() {
         AppLog.shared.log("Triggering action button recording", level: .debug, category: .general)
-        selectedTab = 0
+        selectedSection = .record
 
         DispatchQueue.main.async {
             AppLog.shared.log("Action button: isRecording=\(recorderVM.isRecording), isStartingRecording=\(recorderVM.isStartingRecording)", level: .debug, category: .general)
@@ -514,6 +551,29 @@ struct ContentView: View {
                 recorderVM.startRecording()
             }
         }
+    }
+}
+
+/// A storage failure is intentionally distinct from a successful empty library.
+/// The screen provides only non-destructive recovery guidance; slice A does not
+/// replace or rebuild the failed store in-process.
+struct PersistenceUnavailableView: View {
+    let state: PersistenceStoreState
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Library Storage Unavailable", systemImage: "externaldrive.badge.xmark")
+        } description: {
+            Text(
+                "\(state.userFacingMessage) Close and reopen BisonNotes AI to retry. "
+                    + "Do not delete or move the app's library files."
+            )
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Library storage unavailable")
+        .accessibilityValue(state.userFacingMessage)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.039, green: 0.086, blue: 0.157))
     }
 }
 

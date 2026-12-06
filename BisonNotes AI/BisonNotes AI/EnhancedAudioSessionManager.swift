@@ -16,6 +16,10 @@ import UIKit
 #endif
 
 #if os(iOS)
+private let audioSessionActivationQueue = DispatchQueue(
+    label: "com.bisonnotes.audio-session-activation"
+)
+
 @MainActor
 protocol AudioSessionControlling: AnyObject {
     var category: AVAudioSession.Category { get }
@@ -25,15 +29,25 @@ protocol AudioSessionControlling: AnyObject {
     var currentInput: AVAudioSessionPortDescription? { get }
     var currentOutputTypes: [String] { get }
 
-    func setCategory(
+    /// Like `setActiveOffMainThread`, there is deliberately no blocking form:
+    /// changing the category of an *active* session reconfigures its I/O and can
+    /// stall the main thread (Xcode flags every main-thread call). It runs on
+    /// `audioSessionActivationQueue`, so it stays ordered with activations.
+    func setCategoryOffMainThread(
         _ category: AVAudioSession.Category,
         mode: AVAudioSession.Mode,
         options: AVAudioSession.CategoryOptions
-    ) throws
+    ) async throws
     func setPreferredSampleRate(_ sampleRate: Double) throws
     func setPreferredIOBufferDuration(_ duration: TimeInterval) throws
     func setPreferredInput(_ input: AVAudioSessionPortDescription?) throws
-    func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws
+    /// `AVAudioSession.setActive` is a synchronous round-trip to mediaserverd, so
+    /// on the main thread it can stall the UI — which is what AVAudioSession_iOS.mm
+    /// warns about. There is deliberately no blocking form: every caller is `async`,
+    /// and `audioSessionActivationQueue` gives the ordering that the last synchronous
+    /// caller was really relying on. `.notifyOthersOnDeactivation` is the slowest of
+    /// these: it blocks while other apps are told they may resume.
+    func setActiveOffMainThread(_ active: Bool, options: AVAudioSession.SetActiveOptions) async throws
 }
 
 @MainActor
@@ -53,12 +67,23 @@ final class SystemAudioSessionController: AudioSessionControlling {
         session.currentRoute.outputs.map(\.portType.rawValue)
     }
 
-    func setCategory(
+    func setCategoryOffMainThread(
         _ category: AVAudioSession.Category,
         mode: AVAudioSession.Mode,
         options: AVAudioSession.CategoryOptions
-    ) throws {
-        try session.setCategory(category, mode: mode, options: options)
+    ) async throws {
+        // Enqueue before the first suspension, as setActiveOffMainThread does,
+        // so the category always lands before a later activation.
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            audioSessionActivationQueue.async {
+                do {
+                    try AVAudioSession.sharedInstance().setCategory(category, mode: mode, options: options)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     func setPreferredSampleRate(_ sampleRate: Double) throws {
@@ -73,8 +98,19 @@ final class SystemAudioSessionController: AudioSessionControlling {
         try session.setPreferredInput(input)
     }
 
-    func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws {
-        try session.setActive(active, options: options)
+    func setActiveOffMainThread(_ active: Bool, options: AVAudioSession.SetActiveOptions) async throws {
+        // Enqueue before the first suspension so a later synchronous recovery
+        // activation cannot overtake an earlier deactivation.
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            audioSessionActivationQueue.async {
+                do {
+                    try AVAudioSession.sharedInstance().setActive(active, options: options)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 }
 
@@ -84,6 +120,9 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
 
     // MARK: - Published Properties
     @Published var isConfigured = false
+    /// True while `restoreExclusiveRecordingAfterBackgroundRecovery` waits on
+    /// its category change.
+    private var isRestoringExclusiveRecording = false
     @Published var isMixedAudioEnabled = false
     @Published var isBackgroundRecordingEnabled = false
     @Published var currentConfiguration: AudioSessionConfig?
@@ -100,6 +139,12 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// not call it, so `BackgroundProcessingManager`'s keep-alive guard skipped
     /// itself for the rest of the session.
     private var preparedConfiguration: AudioSessionConfig?
+    private var preparedConfigurationGeneration: UInt64?
+    private var pendingConfiguration: AudioSessionConfig?
+    private var audioSessionTransitionGeneration: UInt64 = 0
+    /// Whether the caller that opened the current transition still wants it. Reset
+    /// by `finishAudioSessionTransition`; see `ensureTransitionIsCurrentAndWanted`.
+    private var transitionIntent: () -> Bool = { true }
 
     // MARK: - Configuration Structures
     struct AudioSessionConfig {
@@ -122,6 +167,24 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
             mode: .default,  // Use .default instead of .voiceChat to preserve recording quality
             options: [.allowBluetoothHFP, .defaultToSpeaker],
             allowMixedAudio: false,
+            backgroundRecording: true
+        )
+
+        /// The recording configuration a recovery activates from the background.
+        ///
+        /// iOS refuses to activate a non-mixable session while the app is in the
+        /// background (`AVAudioSession.ErrorCode.cannotInterruptOthers`, `'!int'`),
+        /// so after a declined or missed call the exclusive `backgroundRecording`
+        /// configuration can never come back until the user reopens the app — and
+        /// the background task expires long before that. A mixable session may be
+        /// activated from the background, so recovery uses this one there. It is
+        /// still a recording configuration (`backgroundRecording: true`), so every
+        /// ownership guard that protects a live recording keeps protecting it.
+        static let backgroundRecordingRecovery = AudioSessionConfig(
+            category: .playAndRecord,
+            mode: .default,
+            options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker],
+            allowMixedAudio: true,
             backgroundRecording: true
         )
 
@@ -149,10 +212,19 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     // MARK: - Public Methods
 
     /// Configure audio session for mixed audio recording (allows other apps to play audio simultaneously)
-    func configureMixedAudioSession() async throws {
+    func configureMixedAudioSession(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        let config = AudioSessionConfig.mixedAudioRecording
+        let generation = beginAudioSessionTransition(
+            pendingConfiguration: config,
+            isStillWanted: isStillWanted
+        )
+        defer { finishAudioSessionTransition(generation) }
+
         do {
-            let config = AudioSessionConfig.mixedAudioRecording
-            try await applyConfiguration(config)
+            try await applyConfiguration(config, generation: generation)
+            try ensureAudioSessionTransitionIsCurrent(generation)
 
             isMixedAudioEnabled = true
             isBackgroundRecordingEnabled = false
@@ -164,7 +236,10 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
             // Prefer Bluetooth HFP if available for recording input
             await autoSelectBestInput()
 
+        } catch is AudioSessionTransitionError {
+            throw AudioSessionTransitionError.superseded
         } catch {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let audioError = AudioProcessingError.audioSessionConfigurationFailed("Mixed audio configuration failed: \(error.localizedDescription)")
             lastError = audioError
             throw audioError
@@ -174,17 +249,33 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// Configure audio session for active recording.
     /// Recording should interrupt other audio so device playback does not bleed
     /// into the captured note, then deactivation lets other apps resume.
-    func configureBackgroundRecording() async throws {
-        // First check if background audio permission is available
-        guard await checkBackgroundAudioPermission() else {
-            let error = AudioProcessingError.backgroundRecordingNotPermitted
-            lastError = error
-            throw error
-        }
+    /// - Parameter isStillWanted: re-checked after the activation await. The stop
+    ///   path cannot be relied on to advance the transition generation here:
+    ///   `deactivateSession()` returns *before* `beginAudioSessionTransition` while a
+    ///   background configuration is pending, which is deliberate — a stale
+    ///   deactivation must not tear down a newer configuration. So a stop landing
+    ///   during the await leaves the generation untouched, and without this the
+    ///   session is committed and the caller goes on to open the microphone after
+    ///   the user has already stopped.
+    func configureBackgroundRecording(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        let config = AudioSessionConfig.backgroundRecording
+        let generation = beginAudioSessionTransition(
+            pendingConfiguration: config,
+            isStillWanted: isStillWanted
+        )
+        defer { finishAudioSessionTransition(generation) }
 
         do {
-            let config = AudioSessionConfig.backgroundRecording
-            try await applyConfiguration(config)
+            // First check if background audio permission is available.
+            guard await checkBackgroundAudioPermission() else {
+                try ensureAudioSessionTransitionIsCurrent(generation)
+                throw AudioProcessingError.backgroundRecordingNotPermitted
+            }
+            try ensureTransitionIsCurrentAndWanted(generation)
+            try await applyConfiguration(config, generation: generation)
+            try ensureTransitionIsCurrentAndWanted(generation)
 
             isMixedAudioEnabled = false
             isBackgroundRecordingEnabled = true
@@ -196,7 +287,10 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
             // Prefer Bluetooth HFP if available for recording input
             await autoSelectBestInput()
 
+        } catch is AudioSessionTransitionError {
+            throw AudioSessionTransitionError.superseded
         } catch {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let audioError = AudioProcessingError.audioSessionConfigurationFailed("Background recording configuration failed: \(error.localizedDescription)")
             lastError = audioError
             throw audioError
@@ -211,7 +305,9 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// recording discards the category that recovery's `activatePreparedSession()`
     /// needs, which surfaces as a bogus activation failure that stops the recording.
     var isOwnedByRecording: Bool {
-        (currentConfiguration ?? preparedConfiguration)?.backgroundRecording == true
+        currentConfiguration?.backgroundRecording == true
+            || preparedConfiguration?.backgroundRecording == true
+            || pendingConfiguration?.backgroundRecording == true
     }
 
     /// Reapply the recording category without activating it.
@@ -220,14 +316,44 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// segment has been finalized. Keeping preparation separate from activation
     /// lets the recovery coordinator classify the real activation error without
     /// deactivating the session as a retry prelude.
-    func prepareBackgroundRecordingForRecovery() async throws {
+    /// - Parameter isStillWanted: the recovery's own liveness test. It is registered
+    ///   here rather than at the activation because the transition spans both, so
+    ///   every suspension point from this call to the commit is covered by it.
+    /// - Parameter mixWithOthers: prepare `backgroundRecordingRecovery` instead of
+    ///   the exclusive configuration; see `AudioActivationFailure.recoveryShouldMixWithOthers`.
+    func prepareBackgroundRecordingForRecovery(
+        mixWithOthers: Bool = false,
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws -> UInt64 {
+        let config = mixWithOthers
+            ? AudioSessionConfig.backgroundRecordingRecovery
+            : AudioSessionConfig.backgroundRecording
+        let generation = beginAudioSessionTransition(
+            pendingConfiguration: config,
+            isStillWanted: isStillWanted
+        )
+        // A successful preparation leaves the transition open, and with it the
+        // caller's intent: `activatePreparedSession(for:)` or
+        // `discardPreparedSession(for:)` closes it. Closing it here reset the
+        // intent to `{ true }` before activation, so a stop that landed during the
+        // activation await was never seen and the session stayed active with
+        // nothing recording behind it.
+        var leaveTransitionOpen = false
+        defer {
+            if !leaveTransitionOpen { finishAudioSessionTransition(generation) }
+        }
+
         guard await checkBackgroundAudioPermission() else {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let error = AudioProcessingError.backgroundRecordingNotPermitted
             lastError = error
             throw error
         }
 
-        try prepareConfiguration(AudioSessionConfig.backgroundRecording)
+        try ensureAudioSessionTransitionIsCurrent(generation)
+        try await prepareConfiguration(config, generation: generation)
+        leaveTransitionOpen = true
+        return generation
     }
 
     /// Activate the configuration prepared for recording recovery.
@@ -235,21 +361,141 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// This method intentionally throws the underlying session error unchanged;
     /// the recovery coordinator records its NSError domain and code before it
     /// applies a retry/defer/fail disposition.
-    func activatePreparedSession() throws {
-        // Falls back to `currentConfiguration` for a caller that re-activates an
-        // already-committed session without preparing a new one.
+    func activatePreparedSession() async throws {
+        try await activatePreparedSession(expectedGeneration: nil)
+    }
+
+    /// Activate the exact configuration produced by a recovery preparation.
+    /// The generation prevents a newer transition from being activated by a
+    /// stale recovery continuation.
+    /// Liveness comes from the intent registered when the transition was opened; see
+    /// `ensureTransitionIsCurrentAndWanted`.
+    ///
+    /// This closes the transition `prepareBackgroundRecordingForRecovery` left
+    /// open, so the recovery's intent is checked on the far side of the
+    /// activation await and an abandoned activation is released.
+    func activatePreparedSession(for generation: UInt64) async throws {
+        defer { finishAudioSessionTransition(generation) }
+        try await activatePreparedSession(expectedGeneration: generation)
+    }
+
+    /// Discard a recovery preparation that was invalidated before activation.
+    func discardPreparedSession(for generation: UInt64) {
+        defer { finishAudioSessionTransition(generation) }
+        guard audioSessionTransitionGeneration == generation,
+              preparedConfigurationGeneration == generation else {
+            return
+        }
+        preparedConfiguration = nil
+        preparedConfigurationGeneration = nil
+    }
+
+    private func activatePreparedSession(expectedGeneration: UInt64?) async throws {
+        if let expectedGeneration {
+            guard preparedConfigurationGeneration == expectedGeneration,
+                  preparedConfiguration != nil else {
+                throw AudioSessionTransitionError.superseded
+            }
+        }
+
         guard let prepared = preparedConfiguration ?? currentConfiguration else {
             throw AudioSessionRecoveryError.missingConfiguration
         }
+        let generation = expectedGeneration ?? preparedConfigurationGeneration ?? audioSessionTransitionGeneration
+        try ensureAudioSessionTransitionIsCurrent(generation)
 
         // Nothing below this line is reached when activation throws, which is the
         // point: the manager only claims the session once it actually holds it.
-        try audioSessionController.setActive(true, options: [])
+        //
+        // The await is safe because `ensureTransitionIsCurrentAndWanted` runs on the
+        // far side of it: a newer transition moves the generation, and a caller that
+        // has given up fails the stored intent. Either way the session is released
+        // before anything is claimed. The old blocking call bought the same
+        // guarantee by stalling the main thread on every recovery.
+        do {
+            try await audioSessionController.setActiveOffMainThread(true, options: [])
+            do {
+                try ensureTransitionIsCurrentAndWanted(generation)
+            } catch {
+                // Live and unwanted: hand it back before anything is claimed.
+                await releaseAbandonedSession(generation: generation, retainingOnFailure: prepared)
+                throw error
+            }
+        } catch {
+            if audioSessionTransitionGeneration == generation,
+               preparedConfigurationGeneration == generation {
+                preparedConfiguration = nil
+                preparedConfigurationGeneration = nil
+            }
+            throw error
+        }
         preparedConfiguration = nil
+        preparedConfigurationGeneration = nil
+        pendingConfiguration = nil
         currentConfiguration = prepared
         isMixedAudioEnabled = prepared.allowMixedAudio
         isBackgroundRecordingEnabled = prepared.backgroundRecording
         isConfigured = true
+    }
+
+    /// Whether the active session is the mixable configuration a background
+    /// recovery fell back to, rather than the exclusive recording session.
+    var isUsingMixableRecoveryRecording: Bool {
+        guard let currentConfiguration else { return false }
+        return currentConfiguration.backgroundRecording && currentConfiguration.allowMixedAudio
+    }
+
+    /// Return a recording that recovery resumed in the background to the
+    /// exclusive `backgroundRecording` configuration.
+    ///
+    /// Only the category options change: the session stays active, so the live
+    /// AVAudioRecorder keeps its input. Dropping `.mixWithOthers` interrupts any
+    /// other app's audio again, so device playback stops bleeding into the note.
+    /// Declines while a transition is pending or prepared, because that
+    /// transition owns the category; a failure keeps the mixable session, which
+    /// still records.
+    /// - Returns: true when the exclusive configuration is now in effect.
+    @discardableResult
+    func restoreExclusiveRecordingAfterBackgroundRecovery() async -> Bool {
+        guard isUsingMixableRecoveryRecording, !isRestoringExclusiveRecording else { return false }
+        guard pendingConfiguration == nil, preparedConfiguration == nil else {
+            AppLog.shared.audioSession(
+                "A session transition is in flight; keeping the mixable recovery session for now",
+                level: .debug
+            )
+            return false
+        }
+
+        // The foreground handler and a finishing recovery can both ask; only
+        // one category change runs at a time.
+        isRestoringExclusiveRecording = true
+        defer { isRestoringExclusiveRecording = false }
+        let generation = audioSessionTransitionGeneration
+
+        let config = AudioSessionConfig.backgroundRecording
+        do {
+            try await audioSessionController.setCategoryOffMainThread(config.category, mode: config.mode, options: config.options)
+        } catch {
+            AppLog.shared.audioSession(
+                "Could not restore the exclusive recording session; continuing with the mixable one: \(error.localizedDescription)",
+                level: .error
+            )
+            return false
+        }
+        // A transition that started during the await owns the session now; its
+        // category is queued after this one, so publishing ours would be stale.
+        guard generation == audioSessionTransitionGeneration, isUsingMixableRecoveryRecording else {
+            AppLog.shared.audioSession(
+                "A session transition started while restoring the exclusive session; leaving it to that transition",
+                level: .debug
+            )
+            return false
+        }
+        currentConfiguration = config
+        isMixedAudioEnabled = config.allowMixedAudio
+        isBackgroundRecordingEnabled = config.backgroundRecording
+        AppLog.shared.audioSession("Restored the exclusive recording session after background recovery")
+        return true
     }
 
     /// Discard manager-side state after iOS reports that media services were
@@ -257,18 +503,30 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// settings before activating; it never deactivates the shared session as
     /// a retry prelude.
     func resetPreparedSessionAfterMediaServicesReset() {
+        audioSessionTransitionGeneration &+= 1
         isConfigured = false
         isMixedAudioEnabled = false
         isBackgroundRecordingEnabled = false
         currentConfiguration = nil
         preparedConfiguration = nil
+        preparedConfigurationGeneration = nil
+        pendingConfiguration = nil
     }
 
     /// Configure standard recording session (fallback for compatibility)
-    func configureStandardRecording() async throws {
+    func configureStandardRecording(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        let config = AudioSessionConfig.standardRecording
+        let generation = beginAudioSessionTransition(
+            pendingConfiguration: config,
+            isStillWanted: isStillWanted
+        )
+        defer { finishAudioSessionTransition(generation) }
+
         do {
-            let config = AudioSessionConfig.standardRecording
-            try await applyConfiguration(config)
+            try await applyConfiguration(config, generation: generation)
+            try ensureAudioSessionTransitionIsCurrent(generation)
 
             isMixedAudioEnabled = false
             isBackgroundRecordingEnabled = false
@@ -277,7 +535,10 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
 
             AppLog.shared.audioSession("Standard recording session configured successfully")
 
+        } catch is AudioSessionTransitionError {
+            throw AudioSessionTransitionError.superseded
         } catch {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let audioError = AudioProcessingError.audioSessionConfigurationFailed("Standard recording configuration failed: \(error.localizedDescription)")
             lastError = audioError
             throw audioError
@@ -287,11 +548,24 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// Configure audio session for in-app recording playback.
     /// Do not mix with other apps here: recording playback should take over,
     /// then `deactivateSession()` notifies interrupted audio apps to resume.
-    func configurePlaybackSession() async throws {
+    func configurePlaybackSession(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        let generation = beginAudioSessionTransition(isStillWanted: isStillWanted)
+        defer { finishAudioSessionTransition(generation) }
+
         do {
-            try audioSessionController.setCategory(.playback, mode: .default, options: [])
-            try audioSessionController.setActive(true, options: [])
+            try await audioSessionController.setCategoryOffMainThread(.playback, mode: .default, options: [])
+            // A stop during the category await has already queued its
+            // deactivation; activating now would land after it and leave the
+            // session live with nothing behind it.
+            try ensureTransitionIsCurrentAndWanted(generation)
+            try await audioSessionController.setActiveOffMainThread(true, options: [])
+            try ensureAudioSessionTransitionIsCurrent(generation)
+        } catch is AudioSessionTransitionError {
+            throw AudioSessionTransitionError.superseded
         } catch {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let audioError = AudioProcessingError.audioSessionConfigurationFailed("Playback configuration failed: \(error.localizedDescription)")
             lastError = audioError
             throw audioError
@@ -306,17 +580,32 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
     /// Configure audio session for silent background processing keep-alive.
     /// Uses playback instead of playAndRecord so background jobs do not force
     /// microphone/HFP routing that degrades music from other apps.
-    func configureBackgroundProcessingSession() async throws {
-        guard await checkBackgroundAudioPermission() else {
-            let error = AudioProcessingError.backgroundRecordingNotPermitted
-            lastError = error
-            throw error
+    func configureBackgroundProcessingSession(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        guard !isOwnedByRecording else {
+            throw AudioSessionTransitionError.superseded
         }
+        let generation = beginAudioSessionTransition(isStillWanted: isStillWanted)
+        defer { finishAudioSessionTransition(generation) }
 
         do {
-            try audioSessionController.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try audioSessionController.setActive(true, options: [])
+            guard await checkBackgroundAudioPermission() else {
+                try ensureAudioSessionTransitionIsCurrent(generation)
+                throw AudioProcessingError.backgroundRecordingNotPermitted
+            }
+            try ensureAudioSessionTransitionIsCurrent(generation)
+            try await audioSessionController.setCategoryOffMainThread(.playback, mode: .default, options: [.mixWithOthers])
+            // A stop during the category await has already queued its
+            // deactivation; activating now would land after it and leave the
+            // session live with nothing behind it.
+            try ensureTransitionIsCurrentAndWanted(generation)
+            try await audioSessionController.setActiveOffMainThread(true, options: [])
+            try ensureAudioSessionTransitionIsCurrent(generation)
+        } catch is AudioSessionTransitionError {
+            throw AudioSessionTransitionError.superseded
         } catch {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let audioError = AudioProcessingError.audioSessionConfigurationFailed("Background processing configuration failed: \(error.localizedDescription)")
             lastError = audioError
             throw audioError
@@ -380,9 +669,27 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
 
     /// Deactivate audio session
     func deactivateSession() async throws {
+        guard pendingConfiguration?.backgroundRecording != true,
+              preparedConfiguration?.backgroundRecording != true else {
+            AppLog.shared.audioSession(
+                "Recording configuration is pending; skipping stale audio session deactivation",
+                level: .debug
+            )
+            return
+        }
+
+        let generation = beginAudioSessionTransition()
+        defer { finishAudioSessionTransition(generation) }
+
         do {
-            try audioSessionController.setActive(false, options: .notifyOthersOnDeactivation)
+            try await audioSessionController.setActiveOffMainThread(false, options: .notifyOthersOnDeactivation)
+            try ensureAudioSessionTransitionIsCurrent(generation)
+        } catch is AudioSessionTransitionError {
+            // A newer configuration owns the transition now. Its activation is
+            // ordered after this deactivation by the controller queue.
+            return
         } catch {
+            try ensureAudioSessionTransitionIsCurrent(generation)
             let audioError = AudioProcessingError.audioSessionConfigurationFailed("Failed to deactivate session: \(error.localizedDescription)")
             lastError = audioError
             throw audioError
@@ -392,22 +699,36 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
         isBackgroundRecordingEnabled = false
         currentConfiguration = nil
         preparedConfiguration = nil
+        preparedConfigurationGeneration = nil
         AppLog.shared.audioSession("Audio session deactivated and reset")
     }
 
     // MARK: - Private Methods
 
-    private func applyConfiguration(_ config: AudioSessionConfig) async throws {
-        try prepareConfiguration(config)
-        try activatePreparedSession()
+    private func applyConfiguration(_ config: AudioSessionConfig, generation: UInt64) async throws {
+        try await prepareConfiguration(config, generation: generation)
+        // The private form: the configure method that called this owns the
+        // transition and still has to check its intent after the capability
+        // request below.
+        try await activatePreparedSession(expectedGeneration: generation)
 
         if config.backgroundRecording {
             try await requestBackgroundAudioCapability()
+            // Another suspension point, and the session is exclusive by now.
+            do {
+                try ensureTransitionIsCurrentAndWanted(generation)
+            } catch {
+                await releaseAbandonedSession(generation: generation, retainingOnFailure: config)
+                throw error
+            }
         }
     }
 
-    private func prepareConfiguration(_ config: AudioSessionConfig) throws {
-        try audioSessionController.setCategory(config.category, mode: config.mode, options: config.options)
+    private func prepareConfiguration(_ config: AudioSessionConfig, generation: UInt64) async throws {
+        try ensureAudioSessionTransitionIsCurrent(generation)
+        try await audioSessionController.setCategoryOffMainThread(config.category, mode: config.mode, options: config.options)
+        // A newer transition may have started during the await.
+        try ensureAudioSessionTransitionIsCurrent(generation)
 
         if config.category == .playAndRecord {
             try? audioSessionController.setPreferredSampleRate(16000)
@@ -417,6 +738,100 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
         // Held aside, not published: `activatePreparedSession()` commits it once
         // the session is actually active.
         preparedConfiguration = config
+        preparedConfigurationGeneration = generation
+    }
+
+    private func beginAudioSessionTransition(
+        pendingConfiguration: AudioSessionConfig? = nil,
+        isStillWanted: @escaping () -> Bool = { true }
+    ) -> UInt64 {
+        audioSessionTransitionGeneration &+= 1
+        preparedConfiguration = nil
+        preparedConfigurationGeneration = nil
+        self.pendingConfiguration = pendingConfiguration
+        transitionIntent = isStillWanted
+        return audioSessionTransitionGeneration
+    }
+
+    private func finishAudioSessionTransition(_ generation: UInt64) {
+        guard audioSessionTransitionGeneration == generation else { return }
+        pendingConfiguration = nil
+        transitionIntent = { true }
+    }
+
+    private func ensureAudioSessionTransitionIsCurrent(_ generation: UInt64) throws {
+        guard audioSessionTransitionGeneration == generation else {
+            throw AudioSessionTransitionError.superseded
+        }
+    }
+
+    /// The single fence for every resumption point inside a transition.
+    ///
+    /// Two things can invalidate work in flight and only one of them moves the
+    /// generation. A newer transition does; the *caller's* intent going away — the
+    /// user stopping, a second interruption, the recovery coordinator dropping the
+    /// request — does not, and cannot be made to, because the stop path returns
+    /// early while a configuration is pending precisely so a stale deactivation
+    /// cannot tear down a newer one. Checking only the generation is what let an
+    /// abandoned start claim an exclusive session with no recorder behind it.
+    ///
+    /// Every `await` between `beginAudioSessionTransition` and the point the
+    /// configuration is committed must be followed by this, and by
+    /// `releaseAbandonedSession` if the session is already live by then.
+    private func ensureTransitionIsCurrentAndWanted(_ generation: UInt64) throws {
+        try ensureAudioSessionTransitionIsCurrent(generation)
+        guard transitionIntent() else {
+            throw AudioSessionTransitionError.superseded
+        }
+    }
+
+    /// Hands a live session back after its transition was abandoned, and brings the
+    /// published state down with it — but only if the release actually succeeded.
+    ///
+    /// `isOwnedByRecording` reads `currentConfiguration`, so clearing it after a
+    /// failed release would report that nothing holds the session while an exclusive
+    /// one may still be active, with the stop path already returned and nothing left
+    /// to retry. Keeping it leaves the claim truthful and leaves a later
+    /// `deactivateSession()` able to finish: by then the prepared and pending halves
+    /// are clear, so its early return no longer applies.
+    /// - Parameter retainingOnFailure: the configuration the session was activated
+    ///   with. On a *first* start there is no previous `currentConfiguration` to
+    ///   fall back on — the new one is not committed until after the abandonment
+    ///   branch — so a failed release would leave every ownership field nil and
+    ///   `isOwnedByRecording` reporting false while the exclusive session may still
+    ///   be held. Recording it here keeps the claim truthful and keeps a later
+    ///   `deactivateSession()` able to finish: by then the prepared and pending
+    ///   halves are clear, so its early return no longer applies.
+    private func releaseAbandonedSession(
+        generation: UInt64,
+        retainingOnFailure retained: AudioSessionConfig?
+    ) async {
+        do {
+            try await audioSessionController.setActiveOffMainThread(
+                false,
+                options: .notifyOthersOnDeactivation
+            )
+        } catch {
+            AppLog.shared.audioSession(
+                "Abandoned activation could not release the audio session: "
+                    + "\(error.localizedDescription)",
+                level: .error
+            )
+            if audioSessionTransitionGeneration == generation,
+               currentConfiguration == nil,
+               let retained {
+                currentConfiguration = retained
+                isMixedAudioEnabled = retained.allowMixedAudio
+                isBackgroundRecordingEnabled = retained.backgroundRecording
+            }
+            return
+        }
+        guard audioSessionTransitionGeneration == generation else { return }
+        isConfigured = false
+        isMixedAudioEnabled = false
+        isBackgroundRecordingEnabled = false
+        currentConfiguration = nil
+        pendingConfiguration = nil
     }
 
     private func checkBackgroundAudioPermission() async -> Bool {
@@ -502,25 +917,45 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
         // deinitializer; the main-actor manager cannot call into it here.
     }
 
-    func configureMixedAudioSession() async throws {
+    func configureMixedAudioSession(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        // macOS has no AVAudioSession; the parameter exists so shared call sites
+        // compile, and there is no suspension point here for it to guard.
+        _ = isStillWanted
         isConfigured = true
         isMixedAudioEnabled = true
         isBackgroundRecordingEnabled = false
     }
 
-    func configureBackgroundRecording() async throws {
+    func configureBackgroundRecording(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        // macOS has no AVAudioSession; the parameter exists so shared call sites
+        // compile, and there is no suspension point here for it to guard.
+        _ = isStillWanted
         isConfigured = true
         isMixedAudioEnabled = false
         isBackgroundRecordingEnabled = true
     }
 
-    func configurePlaybackSession() async throws {
+    func configurePlaybackSession(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        // macOS has no AVAudioSession; the parameter exists so shared call sites
+        // compile, and there is no suspension point here for it to guard.
+        _ = isStillWanted
         isConfigured = true
         isMixedAudioEnabled = false
         isBackgroundRecordingEnabled = false
     }
 
-    func configureBackgroundProcessingSession() async throws {
+    func configureBackgroundProcessingSession(
+        isStillWanted: @escaping () -> Bool = { true }
+    ) async throws {
+        // macOS has no AVAudioSession; the parameter exists so shared call sites
+        // compile, and there is no suspension point here for it to guard.
+        _ = isStillWanted
         isConfigured = true
         isMixedAudioEnabled = true
         isBackgroundRecordingEnabled = false
@@ -783,6 +1218,14 @@ class EnhancedAudioSessionManager: NSObject, ObservableObject {
 #endif
 
 // MARK: - Error Types
+
+enum AudioSessionTransitionError: Error, LocalizedError {
+    case superseded
+
+    var errorDescription: String? {
+        "The audio session transition was superseded by a newer request."
+    }
+}
 
 enum AudioProcessingError: Error, LocalizedError {
     case audioSessionConfigurationFailed(String)

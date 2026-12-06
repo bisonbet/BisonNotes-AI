@@ -15,6 +15,9 @@ struct AudioPlayerView: View {
     @EnvironmentObject var appCoordinator: AppDataCoordinator
     @Environment(\.dismiss) private var dismiss
     @Environment(\.nativeMacPresentationContext) private var presentationContext
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var duration: TimeInterval = 0
     @State private var showingShareSheet = false
     @State private var editableTitle: String = ""
@@ -31,11 +34,11 @@ struct AudioPlayerView: View {
     // Transcript-from-recording flow
     @ObservedObject private var transcriptionStarter = TranscriptionStarter.shared
     @ObservedObject private var backgroundProcessingManager = BackgroundProcessingManager.shared
-    @State private var showingAudioCleanupPrompt = false
     @State private var recordingPendingTranscription: RecordingEntry?
     @State private var selectedRecordingForTranscript: RecordingEntry?
     @State private var transcriptStateRefresh = false
     @State private var hasStoppedPlayback = false
+    @State private var showingTrimSheet = false
 
     private var isNativeMacModelessWindow: Bool {
         if case .modelessWindow = presentationContext {
@@ -55,8 +58,16 @@ struct AudioPlayerView: View {
         )
     }
 
-    var body: some View {
+    /// The player: title, Keep on This Device, transcript and trim actions, and
+    /// the scrubber and transport. Its layout does not change with the
+    /// arrangement — transport buttons stay where they are ("small adjustments
+    /// over rearrangement").
+    private var playerColumn: some View {
         VStack(spacing: 0) {
+            // In the library's detail column the recording's title is the
+            // navigation title and Export is a toolbar item, so the page has no
+            // header of its own.
+            if !isEmbeddedInSplitColumn {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Audio Player")
@@ -76,6 +87,7 @@ struct AudioPlayerView: View {
             .padding(.horizontal, 20)
             .padding(.top, 18)
             .padding(.bottom, 14)
+            }
 
             ScrollView {
                 VStack(spacing: 16) {
@@ -91,7 +103,10 @@ struct AudioPlayerView: View {
                         localOnlyPreferenceRow
                             .accessibilityIdentifier(BisonNotesAccessibilityID.audioPlayerKeepOnThisDevice)
 
-                        transcriptActionRow
+                        HStack(spacing: 10) {
+                            transcriptActionRow
+                            trimActionButton
+                        }
                     }
                     .padding(16)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -174,7 +189,7 @@ struct AudioPlayerView: View {
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .accessibilityIdentifier(BisonNotesAccessibilityID.audioPlayerPlaybackSection)
 
-                    if !isNativeMacModelessWindow {
+                    if !isNativeMacModelessWindow && !isEmbeddedInSplitColumn {
                         Button("Close") {
                             closeAudioPlayer()
                         }
@@ -187,10 +202,69 @@ struct AudioPlayerView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 24)
             }
+    }
+    }
+
+    /// On iOS 27.1 the recording's transcript follows playback beside the
+    /// player when there is room (`SideBySideArrangement`), either side of
+    /// iPhone Duo's fold. Without room the player is shown alone, as before.
+    @ViewBuilder
+    private var playerLayout: some View {
+        #if os(iOS)
+        if #available(iOS 27.1, *) {
+            SideBySideArrangement { _ in
+                playerColumn
+            } secondary: {
+                PlayerTranscriptView(recordingURL: recording.url, canPlay: audioLoadError == nil)
+            }
+        } else {
+            playerColumn
         }
+        #else
+        playerColumn
+        #endif
+    }
+
+    /// In the recordings library the player is a detail column: `onClose`
+    /// clears the library's selection.
+    private var isEmbeddedInSplitColumn: Bool {
+        #if os(iOS)
+        onClose != nil
+        #else
+        false
+        #endif
+    }
+
+    var body: some View {
+        playerLayout
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground))
+        #if os(iOS)
+        .navigationTitle(isEmbeddedInSplitColumn ? displayTitle : "")
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
+            #if os(iOS)
+            if isEmbeddedInSplitColumn {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        prepareAudioExport()
+                    } label: {
+                        Label("Export Audio", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Export Audio for \(displayTitle)")
+                    .accessibilityHint("Opens sharing options for this audio file.")
+                }
+                // A pushed column has Back; side by side there is nothing else
+                // to close the player with.
+                if horizontalSizeClass == .regular {
+                    ToolbarItem(placement: .cancellationAction) {
+                        SheetDoneButton(title: "Close") { closeAudioPlayer() }
+                            .accessibilityLabel("Close Audio Player")
+                    }
+                }
+            }
+            #endif
             #if os(macOS)
             if isNativeMacModelessWindow {
                 ToolbarItem(placement: .secondaryAction) {
@@ -215,6 +289,12 @@ struct AudioPlayerView: View {
                     .nativeMacModalSizing(width: 560, height: 440)
             }
         }
+        .sheet(isPresented: $showingTrimSheet) {
+            TrimRecordingView(recording: recording)
+                .environmentObject(appCoordinator)
+                .environmentObject(recorderVM)
+                .nativeMacModalSizing(width: 720, height: 760)
+        }
         .sheet(item: $selectedRecordingForTranscript) { entry in
             if let recordingId = entry.id,
                let transcript = appCoordinator.getTranscriptData(for: recordingId) {
@@ -229,28 +309,9 @@ struct AudioPlayerView: View {
                     .nativeMacPresentationContext(.modalSheet)
             }
         }
-        .confirmationDialog(
-            "Clean Audio Before Transcribing?",
-            isPresented: $showingAudioCleanupPrompt,
-            titleVisibility: .visible
-        ) {
-            Button("Clean & Transcribe") {
-                if let pending = recordingPendingTranscription {
-                    recordingPendingTranscription = nil
-                    transcriptionStarter.startTranscription(for: pending, cleanFirst: true, appCoordinator: appCoordinator)
-                }
-            }
-            Button("Transcribe As-Is") {
-                if let pending = recordingPendingTranscription {
-                    recordingPendingTranscription = nil
-                    transcriptionStarter.startTranscription(for: pending, cleanFirst: false, appCoordinator: appCoordinator)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                recordingPendingTranscription = nil
-            }
-        } message: {
-            Text("Cleaning reduces static and normalizes volume, which can improve transcription accuracy. The original audio file is not changed.")
+        .sheet(item: $recordingPendingTranscription) { recording in
+            AudioTranscriptionOptionsSheet(recording: recording)
+                .environmentObject(appCoordinator)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TranscriptionCompleted"))) { _ in
             transcriptStateRefresh.toggle()
@@ -336,7 +397,7 @@ struct AudioPlayerView: View {
         guard !hasStoppedPlayback else { return }
         hasStoppedPlayback = true
 
-        if recorderVM.isPlaying {
+        if recorderVM.isPlaying || recorderVM.isPreparingPlayback {
             recorderVM.stopPlaying()
         }
     }
@@ -345,9 +406,12 @@ struct AudioPlayerView: View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: isCloudSyncDisabled ? "iphone" : "icloud")
                 .font(.headline)
-                .foregroundColor(isCloudSyncDisabled ? .indigo : .blue)
+                .foregroundColor(isCloudSyncDisabled ? .indigo : .bisonActionForeground)
                 .frame(width: 34, height: 34)
-                .background((isCloudSyncDisabled ? Color.indigo : Color.blue).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(
+                    (isCloudSyncDisabled ? Color.indigo : Color.bisonActionForeground).opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("Keep on This Device")
@@ -391,31 +455,21 @@ struct AudioPlayerView: View {
             Button(action: {
                 if !isProcessing, audioLoadError == nil {
                     recordingPendingTranscription = entry
-                    showingAudioCleanupPrompt = true
                 }
             }) {
                 HStack(spacing: 8) {
                     if isProcessing {
                         ProgressView()
                             .scaleEffect(0.8)
-                            .tint(.white)
+                            .tint(.primary)
                         Text("Transcribing…")
                     } else {
                         Image(systemName: "text.bubble")
                         Text("Generate Transcript")
                     }
                 }
-                .font(.subheadline)
-                .fontWeight(.medium)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(
-                    (isProcessing ? Color.orange : Color.accentColor).opacity(0.12),
-                    in: Capsule()
-                )
-                .foregroundColor(isProcessing ? .orange : .accentColor)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LibraryPrimaryActionButtonStyle())
             .disabled(isProcessing || audioLoadError != nil)
             .accessibilityLabel(
                 isProcessing
@@ -424,8 +478,35 @@ struct AudioPlayerView: View {
             )
             .accessibilityValue(isProcessing ? "In progress" : "Ready")
             .accessibilityHint("Opens options before generating a transcript from this audio.")
+            .accessibilityIdentifier(BisonNotesAccessibilityID.audioPlayerTranscript)
             .id("transcript-action-\(recordingId)-\(isProcessing)-\(transcriptStateRefresh)")
         }
+    }
+
+    /// Opens the trim sheet. The trimmed clip becomes a new recording, so this
+    /// is offered whether or not the recording already has a transcript.
+    private var trimActionButton: some View {
+        Button {
+            stopPlaybackIfNeeded()
+            hasStoppedPlayback = false
+            showingTrimSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "scissors")
+                Text("Trim")
+            }
+            .font(.subheadline)
+            .fontWeight(.medium)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .foregroundColor(.accentColor)
+        }
+        .buttonStyle(.plain)
+        .disabled(audioLoadError != nil)
+        .accessibilityLabel("Trim \(displayTitle)")
+        .accessibilityHint("Choose a start and end and save that part as a new recording.")
+        .accessibilityIdentifier("bisonnotes.audioPlayer.trim")
     }
 
     private func setupAudio() {
@@ -456,7 +537,7 @@ struct AudioPlayerView: View {
 
     private func togglePlayback() {
         AppLog.shared.recording("Toggle playback - currently playing: \(recorderVM.isPlaying)", level: .debug)
-        if recorderVM.isPlaying {
+        if recorderVM.isPlaying || recorderVM.isPreparingPlayback {
             recorderVM.stopPlaying()
         } else {
             recorderVM.playRecording(url: recording.url)
@@ -504,9 +585,16 @@ struct AudioPlayerView: View {
             return
         }
 
-        guard let recordingEntry = appCoordinator.getRecording(url: recording.url),
-              let recordingId = recordingEntry.id else {
-            titleUpdateError = "Could not find this recording in storage."
+        let recordingId: UUID
+        do {
+            guard let recordingEntry = try appCoordinator.coreDataManager.fetchRecording(url: recording.url),
+                  let id = recordingEntry.id else {
+                titleUpdateError = "Could not find this recording in storage."
+                return
+            }
+            recordingId = id
+        } catch {
+            titleUpdateError = "Could not read this recording from storage: \(error.localizedDescription)"
             return
         }
 
@@ -528,7 +616,7 @@ struct AudioPlayerView: View {
                         userInfo: ["recordingId": recordingId, "newName": trimmedName]
                     )
                     AccessibilitySupport.announce("Recording title updated to \(trimmedName)")
-                    AppLog.shared.recording("Updated recording title from AudioPlayerView to: \(trimmedName)")
+                    AppLog.shared.recording("Updated recording title from AudioPlayerView: \(LogPrivacy.describe(trimmedName))")
                 }
             } catch {
                 await MainActor.run {
@@ -540,21 +628,46 @@ struct AudioPlayerView: View {
     }
 
     private func refreshCloudSyncPreference() {
-        if let recordingId = recording.recordingId,
-           let entry = appCoordinator.getRecording(id: recordingId) {
-            isCloudSyncDisabled = entry.isCloudSyncDisabled
-        } else if let entry = appCoordinator.getRecording(url: recording.url) {
-            isCloudSyncDisabled = entry.isCloudSyncDisabled
-        } else {
-            isCloudSyncDisabled = recording.isCloudSyncDisabled
+        do {
+            let entry: RecordingEntry?
+            if let recordingId = recording.recordingId {
+                entry = try appCoordinator.coreDataManager.fetchRecording(id: recordingId)
+            } else {
+                entry = try appCoordinator.coreDataManager.fetchRecording(url: recording.url)
+            }
+            if let entry {
+                isCloudSyncDisabled = entry.isCloudSyncDisabled
+            }
+        } catch {
+            // This is a refresh-only read. Retain the last displayed value while
+            // the store failure is surfaced through the next mutation attempt.
+            AppLog.shared.coreData(
+                "Could not refresh cloud-sync preference: \(error.localizedDescription)",
+                level: .error
+            )
         }
     }
 
     private func updateCloudSyncPreference(disabled: Bool) {
         guard !isUpdatingCloudSyncPreference else { return }
 
-        guard let recordingId = recording.recordingId ?? appCoordinator.getRecording(url: recording.url)?.id else {
-            cloudSyncPreferenceError = "Could not find this recording in storage."
+        let recordingId: UUID
+        do {
+            if let explicitID = recording.recordingId {
+                guard try appCoordinator.coreDataManager.fetchRecording(id: explicitID) != nil else {
+                    cloudSyncPreferenceError = "Could not find this recording in storage."
+                    return
+                }
+                recordingId = explicitID
+            } else {
+                guard let resolvedID = try appCoordinator.coreDataManager.fetchRecording(url: recording.url)?.id else {
+                    cloudSyncPreferenceError = "Could not find this recording in storage."
+                    return
+                }
+                recordingId = resolvedID
+            }
+        } catch {
+            cloudSyncPreferenceError = "Could not read this recording from storage: \(error.localizedDescription)"
             return
         }
 
@@ -620,6 +733,7 @@ struct RecordingTitleEditorView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.bisonPrimaryAction)
                 .controlSize(.regular)
                 .accessibilityLabel(isSaving ? "Saving Recording Title" : "Save Recording Title")
                 .accessibilityHint("Saves the edited recording title.")

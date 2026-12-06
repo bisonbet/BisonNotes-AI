@@ -24,11 +24,19 @@ struct RecordingAttemptArtifact: Equatable {
 }
 
 @MainActor
-class AudioRecorderViewModel: NSObject, ObservableObject {
+// `AVAudioRecorderDelegate` refines `Sendable`, and a Sendable conformance has to
+// be declared in the same file as the class. The delegate methods themselves stay
+// in AudioRecorderViewModel+Utilities.swift.
+class AudioRecorderViewModel: NSObject, ObservableObject, AVAudioRecorderDelegate {
 
 	// MARK: - Published Properties
 
-	@Published var isRecording = false
+	@Published var isRecording = false {
+		didSet {
+			guard oldValue != isRecording else { return }
+			updateTranscriptCleanupRecordingActivity()
+		}
+	}
 	@Published var isPlaying = false
 	@Published var recordingTime: TimeInterval = 0
 	@Published var playingTime: TimeInterval = 0
@@ -43,7 +51,12 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 	@Published var isLocationTrackingEnabled: Bool = false
 	@Published var recordingState: RecordingState = .idle
 	@Published var isMacSystemAudioCaptureEnabled: Bool = false
-	@Published var isStartingRecording = false
+	@Published var isStartingRecording = false {
+		didSet {
+			guard oldValue != isStartingRecording else { return }
+			updateTranscriptCleanupRecordingActivity()
+		}
+	}
 
 	// MARK: - Internal Properties (accessed by extensions)
 
@@ -52,10 +65,26 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 	// Reference to the app coordinator for adding recordings to registry
 	var appCoordinator: AppDataCoordinator?
 	var workflowManager: RecordingWorkflowManager?
+
+	#if DEBUG
+	/// Injected failure for the merged recording's metadata commit. Lets a test
+	/// run a real segment merge all the way to the point where the merged file is
+	/// in place but Core Data has not acknowledged it — the window in which both
+	/// of this path's production bugs lived. Never set outside tests.
+	var mergeCommitFailureForTesting: (any Error)?
+	var recorderStartForTesting: (@Sendable (URL) async throws -> sending AVAudioRecorder)?
+	#endif
 	var cancellables = Set<AnyCancellable>()
 
 	var audioRecorder: AVAudioRecorder?
+	/// Recovery and Stop wait for a pending worker before inspecting or releasing its audio.
+	var recorderStartupTask: Task<Void, Never>?
+	var recorderStartupInterruptionEpoch: UInt64 = 0
 	var audioPlayer: AVAudioPlayer?
+	/// Identifies the playback request whose player is still being prepared off
+	/// the main actor. Stopping clears it and a newer request replaces it, so a
+	/// preparation that finishes afterwards is discarded instead of starting audio.
+	var pendingPlaybackRequestID: UUID?
 	var recordingTimer: Timer?
 	var playingTimer: Timer?
 	var interruptionObserver: NSObjectProtocol?
@@ -99,7 +128,20 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 	// The user intent remains active while iOS has stopped the current recorder
 	// and the recovery coordinator is deciding whether it can continue.
-	var recordingIntentActive = false
+	var recordingIntentActive = false {
+		didSet {
+			guard recordingIntentActive != oldValue else { return }
+			if recordingIntentActive {
+				recordingDiskWriteSignpost = DiskWriteSignposts.begin(.recording)
+			} else if let interval = recordingDiskWriteSignpost {
+				DiskWriteSignposts.end(interval)
+				recordingDiskWriteSignpost = nil
+			}
+		}
+	}
+	/// Spans the whole recording intent, so every stop path ends it; see
+	/// `recordingIntentActive`.
+	private var recordingDiskWriteSignpost: DiskWriteSignposts.Interval?
 
 	#if os(iOS)
 	let recoveryCoordinator = AudioInterruptionRecoveryCoordinator()
@@ -187,6 +229,17 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 	#if os(iOS)
 	var callObserver: CXCallObserver?
 	var callInterruptionTracker = CallInterruptionTracker()
+	/// The `.shouldResume` option of an AVAudioSession `.ended` that arrived
+	/// while a correlated CallKit call was still active, held for that call's
+	/// end event to act on. nil when no such event is waiting.
+	///
+	/// The `.ended` handler cannot start recovery while CallKit still reports a
+	/// call, and iOS sends `.ended` only once. Dropping it left a backgrounded
+	/// recording with nothing to restart it: an unanswered call that iOS hands
+	/// to Live Voicemail ends its ring (and the interruption) before the call
+	/// itself ends, so CallKit's end — which defers to `.ended` in the
+	/// background — arrived after the only `.ended` had already been discarded.
+	var pendingInterruptionEndShouldResume: Bool?
 	#endif
 	var deferredCallDuration: TimeInterval? // Set when CallKit defers during background
 	let SHORT_CALL_THRESHOLD: TimeInterval = 180 // 3 minutes
@@ -310,6 +363,13 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 	/// Set the app coordinator reference
 	func setAppCoordinator(_ coordinator: AppDataCoordinator) {
+		guard coordinator.storageState.isOperational else {
+			AppLog.shared.coreData(
+				"Recorder workflow setup withheld because local storage is unavailable",
+				level: .fault
+			)
+			return
+		}
 		self.appCoordinator = coordinator
 		Task { @MainActor in
 			let workflowManager = RecordingWorkflowManager()
@@ -430,6 +490,9 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 				if self.isRecording, let recorder = self.audioRecorder, recorder.isRecording {
 					AppLog.shared.recording("Recorder still active after backgrounding - no recovery needed")
 					self.recorderStoppedUnexpectedlyTime = nil
+					#if os(iOS)
+					await self.restoreExclusiveRecordingSessionIfForegrounded()
+					#endif
 					self.endBackgroundTask()
 					return
 				}
@@ -567,6 +630,62 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 	// MARK: - Core Recording
 
+	/// Automatic transcript cleanup (S1-mini on the GPU) never runs beside a
+	/// recording's audio engine and live-transcription models. Held from the
+	/// start request, not from when the recorder is running, so cleanup has
+	/// paused before the microphone opens; a start that fails releases it
+	/// when `isStartingRecording` clears. Observed here because many paths
+	/// start and stop a recording.
+	private func updateTranscriptCleanupRecordingActivity() {
+		TranscriptCleanupQueue.shared.recordingActivityDidChange(isRecording: isStartingRecording || isRecording)
+	}
+
+	/// Gives a cleanup run the start request paused a moment to unwind and
+	/// release its model before the recorder starts. Bounded: a recording
+	/// that starts late is worse than one that briefly overlaps cleanup.
+	/// Returns false when the start request `generation` was superseded during
+	/// the wait — stopped and started again — so a newer start owns the
+	/// startup flag and this one must neither proceed nor clear it.
+	private func waitForTranscriptCleanupToUnwind(startupGeneration generation: UInt64) async -> Bool {
+        // A stopped worker may still be inside record(), which can activate I/O.
+        // Drain it before this request configures the shared audio session.
+        await recorderStartupTask?.value
+		let unwound = await TranscriptCleanupCoordinator.waitUntilNoRunIsActive(
+			timeout: Self.transcriptCleanupUnwindTimeout
+		)
+		if !unwound {
+			AppLog.shared.recording(
+				"Transcript cleanup was still unwinding when the recording started",
+				level: .default
+			)
+		}
+		guard recordingStartupGeneration == generation else {
+			AppLog.shared.recording("Recording start superseded while transcript cleanup unwound")
+			return false
+		}
+		return true
+	}
+
+	/// Advanced by every accepted start request, so work suspended on behalf
+	/// of one request can tell when a stop and a new start replaced it.
+	var recordingStartupGeneration: UInt64 = 0
+
+	/// True while the start request `generation` is still the one in progress.
+	/// `isStartingRecording` alone is not enough after a suspension: a stop
+	/// and a newer start set it back to true on that start's behalf.
+	private func isCurrentRecordingStartup(_ generation: UInt64) -> Bool {
+		isStartingRecording && recordingStartupGeneration == generation
+	}
+
+	/// A stop and a newer start replaced the request `generation`. The newer
+	/// start owns the audio session and the startup flag; the old one must
+	/// touch neither.
+	private func isSupersededRecordingStartup(_ generation: UInt64) -> Bool {
+		recordingStartupGeneration != generation
+	}
+
+	private static let transcriptCleanupUnwindTimeout: TimeInterval = 3
+
 	@discardableResult
 	private func beginRecordingStartup() -> Bool {
 		#if os(macOS)
@@ -581,6 +700,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 			)
 			return false
 		}
+		recordingStartupGeneration &+= 1
 		isStartingRecording = true
 		return true
 	}
@@ -591,9 +711,15 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 	func startRecording() {
 		guard beginRecordingStartup() else { return }
+		let startupGeneration = recordingStartupGeneration
 		AppLog.shared.recording("startRecording: requesting microphone permission")
 		#if os(macOS)
-		Task { @MainActor [weak self] in self?.requestMicPermissionAndRecord() }
+		Task { @MainActor [weak self] in
+			guard let self,
+				  await self.waitForTranscriptCleanupToUnwind(startupGeneration: startupGeneration),
+				  self.isStartingRecording else { return }
+			self.requestMicPermissionAndRecord(startupGeneration: startupGeneration)
+		}
 		#else
 		AVAudioApplication.requestRecordPermission { [weak self] granted in
 			Task { @MainActor [weak self] in
@@ -602,13 +728,38 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 					AppLog.shared.recording("startRecording: microphone permission granted")
 					Task { @MainActor [weak self] in
 						guard let self else { return }
+						// Before the session is configured, so the abandoned-start
+						// handling below also covers a stop during this wait.
+						guard await self.waitForTranscriptCleanupToUnwind(
+							startupGeneration: startupGeneration
+						) else { return }
 						do {
-							try await self.enhancedAudioSessionManager.configureBackgroundRecording()
+							// Stopping during the activation await clears this flag. Without it the
+							// manager commits an exclusive session the user no longer wants, and the
+							// stop path cannot undo that: `deactivateSession()` already returned early
+							// while this configuration was pending.
+							try await self.enhancedAudioSessionManager.configureBackgroundRecording(
+								isStillWanted: { [weak self] in self?.isCurrentRecordingStartup(startupGeneration) == true }
+							)
 							AppLog.shared.recording("Background recording session configured")
 							await self.applySelectedInputToSession()
 						} catch {
+							guard !self.isSupersededRecordingStartup(startupGeneration) else { return }
 							AppLog.shared.recording("Failed to configure audio session: \(error)", level: .error)
 							self.errorMessage = "Failed to set up audio: \(error.localizedDescription)"
+							self.finishRecordingStartup()
+							return
+						}
+						guard !self.isSupersededRecordingStartup(startupGeneration) else {
+							AppLog.shared.recording("Recording start superseded during setup; leaving the session to the newer start")
+							return
+						}
+						guard self.isStartingRecording else {
+							AppLog.shared.recording("Recording start abandoned before setup; not opening the microphone")
+							// `applySelectedInputToSession()` is a further suspension point, so the
+							// session can be live and unwanted by the time we get here. Hand it back:
+							// the stop path will not, having returned early while this was pending.
+							try? await self.enhancedAudioSessionManager.deactivateSession()
 							self.finishRecordingStartup()
 							return
 						}
@@ -616,6 +767,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 					}
 				} else {
 					AppLog.shared.recording("startRecording: microphone permission denied", level: .error)
+					guard !self.isSupersededRecordingStartup(startupGeneration) else { return }
 					self.errorMessage = "Microphone permission denied"
 					self.finishRecordingStartup()
 				}
@@ -626,18 +778,18 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 	#if os(macOS)
 	@MainActor
-	private func requestMicPermissionAndRecord() {
+	private func requestMicPermissionAndRecord(startupGeneration: UInt64) {
 		#if os(macOS)
 		let status = AVCaptureDevice.authorizationStatus(for: .audio)
 		AppLog.shared.recording("Mac mic permission status: \(status.rawValue)")
 		switch status {
 		case .authorized:
-			didReceiveMicrophonePermission(granted: true)
+			didReceiveMicrophonePermission(granted: true, startupGeneration: startupGeneration)
 		case .notDetermined:
 			AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
 				Task { @MainActor [weak self] in
 					AppLog.shared.recording("Mac mic permission result: \(granted)")
-					self?.didReceiveMicrophonePermission(granted: granted)
+					self?.didReceiveMicrophonePermission(granted: granted, startupGeneration: startupGeneration)
 				}
 			}
 		case .denied, .restricted:
@@ -654,12 +806,12 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		AppLog.shared.recording("Mac mic permission status: \(status.rawValue)")
 		switch status {
 		case .granted:
-			didReceiveMicrophonePermission(granted: true)
+			didReceiveMicrophonePermission(granted: true, startupGeneration: startupGeneration)
 		case .undetermined:
 			AVAudioApplication.requestRecordPermission { [weak self] granted in
 				Task { @MainActor [weak self] in
 					AppLog.shared.recording("Mac mic permission result: \(granted)")
-					self?.didReceiveMicrophonePermission(granted: granted)
+					self?.didReceiveMicrophonePermission(granted: granted, startupGeneration: startupGeneration)
 				}
 			}
 		case .denied:
@@ -670,7 +822,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		@unknown default:
 			AVAudioApplication.requestRecordPermission { [weak self] granted in
 				Task { @MainActor [weak self] in
-					self?.didReceiveMicrophonePermission(granted: granted)
+					self?.didReceiveMicrophonePermission(granted: granted, startupGeneration: startupGeneration)
 				}
 			}
 		}
@@ -678,7 +830,13 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 	}
 
 	@MainActor
-	private func didReceiveMicrophonePermission(granted: Bool) {
+	private func didReceiveMicrophonePermission(granted: Bool, startupGeneration: UInt64) {
+		// The permission prompt can stay up for as long as the user likes; a
+		// stop and a newer start in the meantime own the startup flag now.
+		guard !isSupersededRecordingStartup(startupGeneration) else {
+			AppLog.shared.recording("Recording start superseded while microphone permission was requested")
+			return
+		}
 		guard granted else {
 			errorMessage = "Microphone permission denied"
 			finishRecordingStartup()
@@ -692,6 +850,11 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		Task { @MainActor [weak self] in
 			guard let self else { return }
 			await self.applySelectedInputToSession()
+			// Stopped, or stopped and started again, while the input was applied.
+			guard self.isCurrentRecordingStartup(startupGeneration) else {
+				AppLog.shared.recording("Recording start abandoned before setup; not opening the microphone")
+				return
+			}
 			self.setupRecording()
 		}
 		#else
@@ -702,9 +865,15 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 	func startBackgroundRecording() {
 		guard beginRecordingStartup() else { return }
+		let startupGeneration = recordingStartupGeneration
 		AppLog.shared.recording("startBackgroundRecording: requesting microphone permission")
 		#if os(macOS)
-		Task { @MainActor [weak self] in self?.requestMicPermissionAndRecord() }
+		Task { @MainActor [weak self] in
+			guard let self,
+				  await self.waitForTranscriptCleanupToUnwind(startupGeneration: startupGeneration),
+				  self.isStartingRecording else { return }
+			self.requestMicPermissionAndRecord(startupGeneration: startupGeneration)
+		}
 		#else
 		AVAudioApplication.requestRecordPermission { [weak self] granted in
 			Task { @MainActor [weak self] in
@@ -713,11 +882,36 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 					AppLog.shared.recording("startBackgroundRecording: microphone permission granted")
 					Task { @MainActor [weak self] in
 						guard let self else { return }
+						// Before the session is configured, so the abandoned-start
+						// handling below also covers a stop during this wait.
+						guard await self.waitForTranscriptCleanupToUnwind(
+							startupGeneration: startupGeneration
+						) else { return }
 						do {
-							try await self.enhancedAudioSessionManager.configureBackgroundRecording()
+							// Stopping during the activation await clears this flag. Without it the
+							// manager commits an exclusive session the user no longer wants, and the
+							// stop path cannot undo that: `deactivateSession()` already returned early
+							// while this configuration was pending.
+							try await self.enhancedAudioSessionManager.configureBackgroundRecording(
+								isStillWanted: { [weak self] in self?.isCurrentRecordingStartup(startupGeneration) == true }
+							)
 							await self.applySelectedInputToSession()
 						} catch {
+							guard !self.isSupersededRecordingStartup(startupGeneration) else { return }
 							AppLog.shared.recording("Failed to configure audio session: \(error)", level: .error)
+							self.finishRecordingStartup()
+							return
+						}
+						guard !self.isSupersededRecordingStartup(startupGeneration) else {
+							AppLog.shared.recording("Recording start superseded during setup; leaving the session to the newer start")
+							return
+						}
+						guard self.isStartingRecording else {
+							AppLog.shared.recording("Recording start abandoned before setup; not opening the microphone")
+							// `applySelectedInputToSession()` is a further suspension point, so the
+							// session can be live and unwanted by the time we get here. Hand it back:
+							// the stop path will not, having returned early while this was pending.
+							try? await self.enhancedAudioSessionManager.deactivateSession()
 							self.finishRecordingStartup()
 							return
 						}
@@ -725,6 +919,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 					}
 				} else {
 					AppLog.shared.recording("startBackgroundRecording: microphone permission denied", level: .error)
+					guard !self.isSupersededRecordingStartup(startupGeneration) else { return }
 					self.errorMessage = "Microphone permission denied"
 					self.finishRecordingStartup()
 				}
@@ -746,6 +941,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		interruptionRecordingURL = nil
 		deferredCallDuration = nil
 		callInterruptionTracker.removeAll()
+		pendingInterruptionEndShouldResume = nil
 		interruptionEndHandled = false
 		recoveryFinalizedSegmentURLs.removeAll()
 		// A recovery cancelled mid-finalization can still be suspended inside
@@ -790,56 +986,23 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 			return
 		}
 
-		do {
-			#if os(macOS)
-			Task { @MainActor in
-				await self.setupMacRecording(at: audioFilename)
-			}
-			return
-			#else
-			// Use Whisper-optimized quality for all recordings
-			let selectedQuality = AudioQuality.whisperOptimized
-			let settings = selectedQuality.settings
-
-			audioRecorder = try AVAudioRecorder(url: audioFilename, settings: settings)
-			audioRecorder?.delegate = self
-			AppFileProtection.apply(to: audioFilename)
-
-			// Enable metering for silence detection (used for smart checkpoints)
-			audioRecorder?.isMeteringEnabled = true
-
-			#if targetEnvironment(simulator)
-			AppLog.shared.recording("Running on iOS Simulator - audio recording may have limitations", level: .debug)
-			#endif
-
-			// No background task needed here - audio background mode keeps recording alive
-			audioRecorder?.record()
-			AppFileProtection.apply(to: audioFilename)
-
-			markRecordingStarted()
-			#endif
-
-		} catch {
-			#if os(iOS)
-			recordingIntentActive = false
-			recoveryCoordinator.invalidateRecordingSession(reason: "recorder startup failed")
-			#endif
-			finishRecordingStartup()
-			#if targetEnvironment(simulator)
-			errorMessage = "Recording failed on simulator. Enable Device → Microphone → Internal Microphone in simulator menu, or test on a physical device."
-			AppLog.shared.recording("Simulator audio error: \(error.localizedDescription)", level: .error)
-			#else
-			errorMessage = "Failed to start recording: \(error.localizedDescription)"
-			#endif
+		#if os(macOS)
+		Task { @MainActor in
+			await self.setupMacRecording(at: audioFilename)
 		}
+		#else
+		beginAVAudioRecorderStartup(at: audioFilename)
+		#endif
 	}
 
 	func markRecordingStarted() {
+		// `isRecording` first, so the cleanup hold passes from startup to the
+		// recording without a gap in which the queue could start a run.
+		isRecording = true
 		finishRecordingStartup()
 		#if os(iOS)
 		recordingIntentActive = true
 		#endif
-		isRecording = true
 		recordingState = .recording
 		recordingTime = 0
 		lastCheckpointTime = Date()
@@ -920,6 +1083,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 	func stopRecording() {
 	#if os(iOS)
 		let stoppingRecordingSessionID = recordingSessionID
+		let stoppingStartupTask = recorderStartupTask
 		// Captured here, not inside the merge below: the merge is scheduled
 		// asynchronously, and a recording started before it runs replaces
 		// `recordingSegments` and `mainRecordingURL` with its own.
@@ -932,6 +1096,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		recoveryCoordinator.invalidateRecordingSession(reason: "user stop")
 		deferredCallDuration = nil
 		callInterruptionTracker.removeAll()
+		pendingInterruptionEndShouldResume = nil
 		stopInterruptionWatchdog()
 		#endif
 		finishRecordingStartup()
@@ -1011,6 +1176,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		// Deactivate audio session to restore high-quality music playback.
 		#if os(iOS)
 		Task { @MainActor [weak self] in
+			await stoppingStartupTask?.value
 			guard let self,
 				  self.recordingSessionID == stoppingRecordingSessionID,
 				  !self.recordingIntentActive else { return }
@@ -1050,6 +1216,7 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 		recordingIntentActive = false
 		recoveryCoordinator.invalidateRecordingSession(reason: reason ?? "live transcription stopped")
 		callInterruptionTracker.removeAll()
+		pendingInterruptionEndShouldResume = nil
 		stopInterruptionWatchdog()
 		clearDeferredRecoverySnapshotForCurrentRecording()
 		#endif
@@ -1186,36 +1353,61 @@ class AudioRecorderViewModel: NSObject, ObservableObject {
 
 		let quality = AudioRecorderViewModel.getCurrentAudioQuality()
 
-		let recordingId = workflowManager.createRecording(
-			url: url,
-			name: capturedName,
-			date: capturedDate,
-			fileSize: fileSize,
-			duration: duration,
-			quality: quality,
-			locationData: capturedLocation
-		)
-
-		AppLog.shared.recording("Live transcription recording saved, ID: \(recordingId)")
-
-		// Save the live transcript if we have content
-		if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-		   let coordinator = appCoordinator {
-			let segment = TranscriptSegment(
-				speaker: "Speaker 1",
-				text: transcript,
-				startTime: 0,
-				endTime: duration
+		do {
+			let recordingId = try workflowManager.createRecording(
+				url: url,
+				name: capturedName,
+				date: capturedDate,
+				fileSize: fileSize,
+				duration: duration,
+				quality: quality,
+				locationData: capturedLocation
 			)
-			_ = coordinator.addTranscript(
-				for: recordingId,
-				segments: [segment],
-				speakerMappings: [:],
-				engine: .fluidAudio,
-				processingTime: duration,
-				confidence: 0.9
-			)
-			AppLog.shared.recording("Live transcript saved for recording \(recordingId)")
+
+			AppLog.shared.recording("Live transcription recording saved, ID: \(recordingId)")
+
+			// Save the live transcript if we have content. A recording success
+			// state is not cleared until this dependent save also succeeds.
+			if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+				guard let coordinator = appCoordinator else {
+					throw NSError(
+						domain: "AudioRecorderViewModel",
+						code: -3,
+						userInfo: [NSLocalizedDescriptionKey: "The app coordinator is unavailable for transcript persistence"]
+					)
+				}
+				let segment = TranscriptSegment(
+					speaker: "Speaker 1",
+					text: transcript,
+					startTime: 0,
+					endTime: duration
+				)
+				guard try coordinator.addTranscript(
+					for: recordingId,
+					segments: [segment],
+					speakerMappings: [:],
+					engine: .fluidAudio,
+					processingTime: duration,
+					confidence: 0.9
+				) != nil else {
+					throw NSError(
+						domain: "AudioRecorderViewModel",
+						code: -4,
+						userInfo: [NSLocalizedDescriptionKey: "The live transcript produced no persistable output"]
+					)
+				}
+				AppLog.shared.recording("Live transcript saved for recording \(recordingId)")
+			}
+		} catch {
+			AppLog.shared.recording("Live recording persistence failed; retaining the audio and transcript for retry: \(error)", level: .error)
+			if isCurrentSession() {
+				errorMessage = transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+					? "Recording metadata could not be saved. The audio file was retained for retry."
+					: "Recording saved, but the transcript could not be saved. The audio and transcript were retained for retry."
+				recordingBeingProcessed = false
+				endBackgroundTask()
+			}
+			return
 		}
 
 		guard isCurrentSession() else { return }

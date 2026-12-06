@@ -23,12 +23,21 @@ struct SummariesView: View {
     @ObservedObject private var iCloudManager = iCloudStorageManager.shared
     @ObservedObject private var processingManager = BackgroundProcessingManager.shared
     @State private var recordings: [(recording: RecordingEntry, transcript: TranscriptData?, summary: EnhancedSummaryData?)] = []
-    @State private var selectedRecording: RecordingEntry?
+    /// The recording whose summary is open, kept per scene so it survives
+    /// opening and closing iPhone Duo and relaunches.
+    @SceneStorage("summaries.selectedRecordingID") private var selectedSummaryRecordingID: String?
+    /// Bumped on every open so the split view brings the detail forward even
+    /// when the selection did not change.
+    @State private var summaryRevealToken = 0
+    /// "Show N more" switches the list column to the full list in place rather
+    /// than pushing a page. A page pushed inside the list column sits under the
+    /// detail when a split view is collapsed, so opening a row from it showed
+    /// nothing (iPhone and iPhone Duo).
+    @State private var showingFullSummaryList = false
     @State private var isGeneratingSummary = false
     @State private var generatingSummaryRecordingId: UUID?
     @State private var selectedLocationData: LocationData?
     @State private var locationAddresses: [URL: String] = [:]
-    @State private var showSummary = false
     @State private var showErrorAlert = false
     @State private var errorMessage = ""
     @State private var errorRecoverySuggestion = ""
@@ -44,111 +53,22 @@ struct SummariesView: View {
     @State private var isSummaryCandidatesExpanded = false
     @State private var isSummaryArchiveExpanded = false
     @State private var hasStartedInitialiCloudPromptCheck = false
+    /// The orphan-summary repair is a once-per-session integrity check, not
+    /// something every tab visit needs to re-answer.
+    @State private var hasCheckedForOrphanedSummaries = false
 
     @AppStorage("hasSeeniCloudPrompt") private var hasSeeniCloudPrompt = false
 
     // MARK: - Body
 
     var body: some View {
-        AdaptiveNavigationWrapper {
-            mainContentView
-                .navigationTitle("Summaries")
-                .searchable(text: $searchText, prompt: "Search summaries, tasks, reminders...")
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button(action: { showDateFilter = true }) {
-                            Image(systemName: isDateFilterActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                        }
-                        .accessibilityLabel("Filter Summaries")
-                    }
-                }
-                .onAppear {
-                    // First refresh file relationships
-                    enhancedFileManager.refreshAllRelationships()
-
-                    // Then load recordings after a brief delay to ensure relationships are established
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        loadRecordings()
-                    }
-
-                    // Configure the transcription manager with the selected engine
-                    let selectedEngine = TranscriptionEngine(rawValue: UserDefaults.standard.string(forKey: "selectedTranscriptionEngine") ?? TranscriptionEngine.fluidAudio.rawValue) ?? .fluidAudio
-                    enhancedTranscriptionManager.updateTranscriptionEngine(selectedEngine)
-
-                    // Show first-time iCloud prompt if not seen before and there are summaries
-                    checkForFirstTimeiCloudPrompt()
-                }
-                .onReceive(appCoordinator.objectWillChange) { _ in
-                    // Refresh the view when coordinator changes
-                    if PerformanceOptimizer.shouldLogEngineInitialization() {
-                        AppLogger.shared.verbose("Received coordinator change notification", category: "SummariesView")
-                    }
-                    DispatchQueue.main.async {
-                        self.refreshTrigger.toggle()
-                        if PerformanceOptimizer.shouldLogEngineInitialization() {
-                            AppLogger.shared.verbose("Toggled refresh trigger to \(self.refreshTrigger)", category: "SummariesView")
-                        }
-                    }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willEnterForegroundNotification)) { _ in
-                    // Refresh when app comes to foreground
-                    loadRecordings()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("iCloudReconcileCompleted"))) { _ in
-                    loadRecordings()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SummaryDeleted"))) { _ in
-                    // Refresh when a summary is deleted
-                    AppLog.shared.summarization("Received summary deletion notification, refreshing...", level: .debug)
-                    loadRecordings()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RecordingRenamed"))) { _ in
-                    // Refresh recordings list when a recording is renamed
-                    if PerformanceOptimizer.shouldLogEngineInitialization() {
-                        AppLogger.shared.verbose("Received recording renamed notification, refreshing list", category: "SummariesView")
-                    }
-                    loadRecordings()
-                }
-        }
-        .sheet(isPresented: $showSummary) {
-            if let recording = selectedRecording {
-                // Try to get enhanced summary first, fallback to legacy
-                if let recordingId = recording.id,
-                   let enhancedSummary = appCoordinator.getCompleteRecordingData(id: recordingId)?.summary {
-                    SummaryDetailView(
-                        recording: RecordingFile(
-                            url: URL(string: recording.recordingURL ?? "") ?? URL(fileURLWithPath: ""),
-                            name: recording.recordingName ?? "Unknown",
-                            date: recording.recordingDate ?? Date(),
-                            duration: recording.duration,
-                            locationData: appCoordinator.coreDataManager.getLocationData(for: recording)
-                        ),
-                        summaryData: enhancedSummary
-                    )
-                } else {
-                    // FIX: Provide a View for the 'else' case to satisfy the ViewBuilder.
-                    VStack(spacing: 16) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 50))
-                            .foregroundColor(.secondary)
-                        Text("Summary Not Available")
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        Text("A summary for this recording could not be found.")
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal)
-                    }
-                }
-            }
-        }
-        .onChange(of: showSummary) { _, newValue in
-            if !newValue {
-                // Sheet was dismissed, refresh the view
+        navigationRoot
+        .onChange(of: selectedSummaryRecordingID) { _, newValue in
+            if newValue == nil {
+                // The summary closed; refresh so the list's button states update.
                 if PerformanceOptimizer.shouldLogEngineInitialization() {
-                    AppLogger.shared.verbose("Summary sheet dismissed, refreshing UI", category: "SummariesView")
+                    AppLogger.shared.verbose("Summary detail closed, refreshing UI", category: "SummariesView")
                 }
-                // Force a UI refresh to update button states
                 DispatchQueue.main.async {
                     self.refreshTrigger.toggle()
                 }
@@ -239,6 +159,134 @@ struct SummariesView: View {
         }
     } // End of body variable
 
+    // MARK: - Navigation
+
+    /// iOS and iPadOS show the list with the open summary beside it at regular
+    /// width (iPhone Duo's inner display, iPad) and push it at compact width.
+    /// macOS opens summaries in their own windows and keeps its sidebar host.
+    @ViewBuilder
+    private var navigationRoot: some View {
+        #if os(macOS)
+        AdaptiveNavigationWrapper {
+            listColumn
+        }
+        #else
+        ListDetailSplitView(
+            selectionID: selectedSummaryRecordingID,
+            revealToken: summaryRevealToken,
+            dismissalStorageKey: "summaries.detailDismissed"
+        ) {
+            listColumn
+        } detail: {
+            summaryDetailColumn
+        }
+        #endif
+    }
+
+    private var listColumn: some View {
+        mainContentView
+            .navigationTitle("Summaries")
+            .searchable(text: $searchText, prompt: "Search summaries, tasks, reminders...")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(action: { showDateFilter = true }) {
+                        Image(systemName: isDateFilterActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    }
+                    .accessibilityLabel("Filter Summaries")
+                }
+            }
+            .onAppear {
+                // Load first. The relationship refresh does not feed this list —
+                // it maintains a separate cache — and waiting on it behind a
+                // fixed delay is what made the tab show its empty state before
+                // showing any summaries.
+                loadRecordings()
+                enhancedFileManager.refreshAllRelationships()
+
+                // Configure the transcription manager with the selected engine
+                let selectedEngine = TranscriptionEngine(rawValue: UserDefaults.standard.string(forKey: "selectedTranscriptionEngine") ?? TranscriptionEngine.fluidAudio.rawValue) ?? .fluidAudio
+                enhancedTranscriptionManager.updateTranscriptionEngine(selectedEngine)
+
+                // Show first-time iCloud prompt if not seen before and there are summaries
+                checkForFirstTimeiCloudPrompt()
+            }
+            .onReceive(appCoordinator.objectWillChange) { _ in
+                // Refresh the view when coordinator changes
+                if PerformanceOptimizer.shouldLogEngineInitialization() {
+                    AppLogger.shared.verbose("Received coordinator change notification", category: "SummariesView")
+                }
+                DispatchQueue.main.async {
+                    self.refreshTrigger.toggle()
+                    if PerformanceOptimizer.shouldLogEngineInitialization() {
+                        AppLogger.shared.verbose("Toggled refresh trigger to \(self.refreshTrigger)", category: "SummariesView")
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: PlatformLifecycle.willEnterForegroundNotification)) { _ in
+                // Refresh when app comes to foreground
+                loadRecordings()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("iCloudReconcileCompleted"))) { _ in
+                loadRecordings()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SummaryDeleted"))) { _ in
+                // Refresh when a summary is deleted
+                AppLog.shared.summarization("Received summary deletion notification, refreshing...", level: .debug)
+                loadRecordings()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RecordingRenamed"))) { _ in
+                // Refresh recordings list when a recording is renamed
+                if PerformanceOptimizer.shouldLogEngineInitialization() {
+                    AppLogger.shared.verbose("Received recording renamed notification, refreshing list", category: "SummariesView")
+                }
+                loadRecordings()
+            }
+    }
+
+    #if !os(macOS)
+    @ViewBuilder
+    private var summaryDetailColumn: some View {
+        if let idString = selectedSummaryRecordingID,
+           let recordingId = UUID(uuidString: idString),
+           let data = appCoordinator.getCompleteRecordingData(id: recordingId),
+           let summary = data.summary {
+            SummaryDetailView(
+                recording: RecordingFile(
+                    url: URL(string: data.recording.recordingURL ?? "") ?? URL(fileURLWithPath: ""),
+                    name: data.recording.recordingName ?? "Unknown",
+                    date: data.recording.recordingDate ?? Date(),
+                    duration: data.recording.duration,
+                    locationData: appCoordinator.coreDataManager.getLocationData(for: data.recording)
+                ),
+                summaryData: summary
+            )
+            // Fresh view state for each summary; the detail keeps its own
+            // edits, export and regeneration state.
+            .id(recordingId)
+            .environment(\.embeddedDetailClose, EmbeddedDetailClose(id: "summaries") { selectedSummaryRecordingID = nil })
+        } else if selectedSummaryRecordingID != nil {
+            ContentUnavailableView(
+                "Summary Not Available",
+                systemImage: "doc.text.magnifyingglass",
+                description: Text("A summary for this recording could not be found.")
+            )
+            .onAppear {
+                // A selection restored from scene storage can name a recording
+                // or summary deleted since. Drop it rather than leave a dead
+                // detail open.
+                AppLog.shared.summarization("Cleared a summary selection that no longer exists", level: .debug)
+                selectedSummaryRecordingID = nil
+            }
+        } else {
+            ContentUnavailableView(
+                "Select a Summary",
+                systemImage: "doc.text",
+                description: Text("Choose a summary from the list to read it here.")
+            )
+        }
+    }
+    #endif
+
     // MARK: - Main Content View
 
     private var mainContentView: some View {
@@ -248,6 +296,21 @@ struct SummariesView: View {
                 emptyStateView
             } else if filtered.isEmpty {
                 noResultsView
+            } else if showingFullSummaryList {
+                // The full-list view carries its own date-filter banner and title.
+                summariesFullListView
+                    #if !os(macOS)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                showingFullSummaryList = false
+                            } label: {
+                                Label("Summaries", systemImage: "chevron.backward")
+                            }
+                            .accessibilityIdentifier("bisonnotes.summaries.full-list.back")
+                        }
+                    }
+                    #endif
             } else {
                 VStack(spacing: 0) {
                     if isDateFilterActive {
@@ -262,7 +325,7 @@ struct SummariesView: View {
     private var activeDateFilterBanner: some View {
         HStack {
             Image(systemName: "calendar")
-                .foregroundColor(.blue)
+                .foregroundColor(.bisonActionForeground)
             Text("\(dateFilterStart, format: .dateTime.month().day()) - \(dateFilterEnd, format: .dateTime.month().day())")
                 .font(.subheadline)
             Spacer()
@@ -376,12 +439,12 @@ struct SummariesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         showDateFilter = false
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Apply") {
+                    SheetConfirmButton(title: "Apply") {
                         isDateFilterActive = true
                         showDateFilter = false
                         refreshTrigger.toggle()
@@ -414,8 +477,8 @@ struct SummariesView: View {
                 }
 
                 if filtered.count > recentRecordings.count {
-                    NavigationLink {
-                        summariesFullListView
+                    Button {
+                        showingFullSummaryList = true
                     } label: {
                         moreRowView(remainingCount: filtered.count - recentRecordings.count)
                     }
@@ -432,7 +495,12 @@ struct SummariesView: View {
         .refreshable {
             loadRecordings()
         }
-        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)-\(searchText)")
+        // Deliberately excludes `searchText`. Identity is what SwiftUI uses to decide
+        // this is a *different* view, so having a keystroke change it tore down and
+        // rebuilt the whole list on every character — re-firing `onAppear` and the
+        // full reload behind it. Filter changes still reset the list; the `ForEach`
+        // already diffs rows by `objectID`, so search filters in place.
+        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)")
         .accessibilityIdentifier(BisonNotesAccessibilityID.summaryList)
         #endif
     }
@@ -500,7 +568,12 @@ struct SummariesView: View {
         .refreshable {
             loadRecordings()
         }
-        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)-\(searchText)")
+        // Deliberately excludes `searchText`. Identity is what SwiftUI uses to decide
+        // this is a *different* view, so having a keystroke change it tore down and
+        // rebuilt the whole list on every character — re-firing `onAppear` and the
+        // full reload behind it. Filter changes still reset the list; the `ForEach`
+        // already diffs rows by `objectID`, so search filters in place.
+        .id("list-\(isDateFilterActive)-\(dateFilterStart)-\(dateFilterEnd)")
         .accessibilityIdentifier(BisonNotesAccessibilityID.summaryList)
     }
 
@@ -691,9 +764,9 @@ struct SummariesView: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: summary == nil ? "doc.text.magnifyingglass" : "doc.text.fill")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(summary == nil ? .accentColor : .blue)
+                    .foregroundColor(.bisonActionForeground)
                     .frame(width: 38, height: 38)
-                    .background((summary == nil ? Color.accentColor : Color.blue).opacity(0.14))
+                    .background(Color.bisonActionForeground.opacity(0.14))
                     .clipShape(RoundedRectangle(cornerRadius: 11))
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -735,6 +808,7 @@ struct SummariesView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
+        .openInDetailHighlight(isOpenInDetail(recording.id, selectedID: selectedSummaryRecordingID), cornerRadius: 18)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(
@@ -782,7 +856,7 @@ struct SummariesView: View {
                 .font(.caption)
 
             Image(systemName: (recording.summary != nil) ? "doc.text.fill" : "doc.text.magnifyingglass")
-                .foregroundColor((recording.summary != nil) ? .blue : .gray)
+                .foregroundColor((recording.summary != nil) ? .bisonActionForeground : .gray)
                 .font(.caption)
         }
         .padding(.horizontal, 8)
@@ -807,15 +881,19 @@ struct SummariesView: View {
                     openWindow(id: NativeWindowID.summary, value: recordingID)
                 }
                 #else
-                selectedRecording = recording
-                showSummary = true
+                selectedSummaryRecordingID = recording.id?.uuidString
+                summaryRevealToken &+= 1
+                AppLog.shared.summarization(
+                    "Open summary requested; detail column revealed (token \(summaryRevealToken))",
+                    level: .debug
+                )
                 #endif
             }) {
                 Label("View Summary", systemImage: "doc.text.fill")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 12)
                     .frame(height: 34)
-                    .background(Color.blue.opacity(0.14))
+                    .background(Color.bisonActionForeground.opacity(0.14))
                     .foregroundColor(.primary)
                     .clipShape(Capsule())
             }
@@ -908,44 +986,58 @@ struct SummariesView: View {
 
     private func loadRecordings() {
         // URL sync is now only needed on app startup - getAbsoluteURL() handles runtime resolution
+        do {
+            let recordingsWithData = try appCoordinator.getAllRecordingsWithData()
 
-        let recordingsWithData = appCoordinator.getAllRecordingsWithData()
+            // Show recordings that either have a transcript (can generate) OR already have a summary.
+            // Assign only after the complete read succeeds so a failure retains the last snapshot.
+            recordings = recordingsWithData.compactMap { recordingData in
+                let recording = recordingData.recording
+                let transcript = recordingData.transcript
+                let summary = recordingData.summary
 
-        // Show recordings that either have a transcript (can generate) OR already have a summary
-        recordings = recordingsWithData.compactMap { recordingData in
-            let recording = recordingData.recording
-            let transcript = recordingData.transcript
-            let summary = recordingData.summary
-
-            if transcript != nil || summary != nil || recording.summary != nil {
-                return (recording: recording, transcript: transcript, summary: summary)
-            } else {
-                return nil
-            }
-        }
-
-        // Debug Core Data state check (logging removed)
-        Task { @MainActor in
-            // Check what's actually in Core Data
-            let allRecordings = appCoordinator.coreDataManager.getAllRecordings()
-            let allSummaries = appCoordinator.coreDataManager.getAllSummaries()
-
-            if allSummaries.count > 0 && allRecordings.count < allSummaries.count {
-                // Attempt to repair orphaned summaries if needed
-
-                // Try to repair the orphaned summaries using CoreDataManager
-                let repairedCount = appCoordinator.coreDataManager.repairOrphanedSummaries()
-
-                if repairedCount > 0 {
-                    AppLog.shared.summarization("Repaired \(repairedCount) orphaned summaries")
-                    // Reload the view after repair
-                    DispatchQueue.main.async {
-                        self.loadRecordings()
-                    }
+                if transcript != nil || summary != nil || recording.summary != nil {
+                    return (recording: recording, transcript: transcript, summary: summary)
+                } else {
+                    return nil
                 }
             }
+        } catch {
+            errorMessage = "Could not load summaries: \(error.localizedDescription)"
+            errorRecoverySuggestion = "Your existing on-screen data was retained. Try again when storage is available."
+            showErrorAlert = true
+            return
         }
 
+        // Orphan repair, from counts this load already has. Re-reading both tables
+        // here meant every visit to the tab paid two more full fetches to answer a
+        // question the rows in hand could answer.
+        guard !hasCheckedForOrphanedSummaries else { return }
+
+        Task { @MainActor in
+            do {
+                let recordingCount = try appCoordinator.coreDataManager.countRecordings()
+                let summaryCount = try appCoordinator.coreDataManager.countSummaries()
+
+                if summaryCount > 0, recordingCount < summaryCount {
+                    let repairedCount = try appCoordinator.coreDataManager.repairOrphanedSummaries()
+
+                    if repairedCount > 0 {
+                        AppLog.shared.summarization("Repaired \(repairedCount) orphaned summaries")
+                        loadRecordings()
+                    }
+                }
+                // Only a check that actually completed retires the once-per-session
+                // guard. Setting it up front meant one transient storage failure
+                // silenced the integrity check for the rest of the view's life,
+                // while the alert told the user to try again.
+                hasCheckedForOrphanedSummaries = true
+            } catch {
+                errorMessage = "Could not verify summary storage: \(error.localizedDescription)"
+                errorRecoverySuggestion = "Your existing on-screen data was retained."
+                showErrorAlert = true
+            }
+        }
     }
 
     private func generateSummary(for recording: RecordingEntry) {
@@ -956,18 +1048,28 @@ struct SummariesView: View {
 
         let selectedEngine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? AIEngineType.mlxSwift.rawValue
         let selectedModel = UserDefaults.standard.string(forKey: "SelectedAIModel")
-        let recordingURL: URL
-        if let absoluteURL = appCoordinator.getAbsoluteURL(for: recording) {
-            recordingURL = absoluteURL
-        } else {
-            recordingURL = URL(fileURLWithPath: recording.recordingURL ?? "")
-        }
         let recordingName = recording.recordingName ?? "Unknown Recording"
 
         AppLog.shared.summarization("Queueing summary job via BackgroundProcessingManager...", level: .debug)
 
         Task {
             do {
+                guard let recordingId = recording.id,
+                      let storedRecording = try appCoordinator.coreDataManager.fetchRecording(id: recordingId) else {
+                    throw BackgroundProcessingError.recordingDeletedDuringProcessing
+                }
+                guard try appCoordinator.coreDataManager.fetchSummary(for: recordingId) == nil else {
+                    await MainActor.run {
+                        isGeneratingSummary = false
+                        generatingSummaryRecordingId = nil
+                    }
+                    return
+                }
+                guard let recordingURL = appCoordinator.getAbsoluteURL(for: storedRecording) else {
+                    throw BackgroundProcessingError.fileNotFound(
+                        "The recording audio is unavailable for summary generation."
+                    )
+                }
                 try await BackgroundProcessingManager.shared.startSummarizationJob(
                     recordingURL: recordingURL,
                     recordingName: recordingName,
@@ -1091,9 +1193,9 @@ struct SummariesView: View {
                     cloudSummaries = try await iCloudManager.fetchAllSummariesFromCloud()
                 }
 
-                // Get local summary IDs from Core Data
-                let localSummaries = appCoordinator.coreDataManager.getAllSummaries()
-                let localSummaryIds = Set(localSummaries.compactMap { $0.id })
+                // Ids only: this comparison never needed the summary bodies, and
+                // faulting all of them in ran on every visit to the tab.
+                let localSummaryIds = try appCoordinator.coreDataManager.allSummaryIDs()
 
                 let cloudOnlySummaries = cloudSummaries.filter { !localSummaryIds.contains($0.id) }
 

@@ -13,6 +13,7 @@ final class BisonNotesAIUITests: XCTestCase {
         static let help = "bisonnotes.settings.local-speaker-labels.help"
         static let offlineVBx = "bisonnotes.settings.local-speaker-labels.method.offline-vbx"
         static let lsEEND = "bisonnotes.settings.local-speaker-labels.method.ls-eend"
+        static let nemotron3 = "bisonnotes.settings.local-speaker-labels.method.nemotron3"
         static let modelStatus = "bisonnotes.settings.local-speaker-labels.model-status"
         static let modelProgress = "bisonnotes.settings.local-speaker-labels.model-progress"
         static let modelError = "bisonnotes.settings.local-speaker-labels.model-error"
@@ -113,6 +114,36 @@ final class BisonNotesAIUITests: XCTestCase {
         XCTAssertEqual(
             localSpeakerElement(LocalSpeakerLabelsTestID.modelStatus, in: app).value as? String,
             "LS-EEND: Download Required"
+        )
+        XCTAssertFalse(
+            app.descendants(matching: .any)[LocalSpeakerLabelsTestID.cancelModel].exists
+        )
+    }
+
+    @MainActor
+    func testNemotron3ExperimentalSelectionPersistsWithoutPreparation() throws {
+        let app = launchSeededApp()
+        openFluidAudioSettings(in: app)
+
+        localSpeakerElement(LocalSpeakerLabelsTestID.toggle, in: app).setSwitch(on: true)
+
+        let nemotronMethod = localSpeakerElement(LocalSpeakerLabelsTestID.nemotron3, in: app)
+        XCTAssertTrue(nemotronMethod.waitForExistence(timeout: 5))
+        XCTAssertTrue(nemotronMethod.label.localizedCaseInsensitiveContains("Experimental"))
+        XCTAssertTrue(nemotronMethod.label.localizedCaseInsensitiveContains("up to 8 speakers"))
+        nemotronMethod.tap()
+
+        let doneButtons = app.buttons.matching(identifier: "Done")
+        XCTAssertTrue(doneButtons.element(boundBy: 0).waitForExistence(timeout: 5))
+        doneButtons.element(boundBy: max(0, doneButtons.count - 1)).tap()
+        app.reachableButton(named: "Configure On Device").tap()
+
+        let reopenedBetaMethod = localSpeakerElement(LocalSpeakerLabelsTestID.nemotron3, in: app)
+        XCTAssertTrue(reopenedBetaMethod.waitForExistence(timeout: 5))
+        XCTAssertEqual(reopenedBetaMethod.value as? String, "Selected")
+        XCTAssertEqual(
+            localSpeakerElement(LocalSpeakerLabelsTestID.modelStatus, in: app).value as? String,
+            "Nemotron 3: Download Required"
         )
         XCTAssertFalse(
             app.descendants(matching: .any)[LocalSpeakerLabelsTestID.cancelModel].exists
@@ -268,7 +299,7 @@ extension BisonNotesAIUITests {
             "--disable-cloud-services"
         ] + extraArguments
         app.launch()
-        XCTAssertTrue(app.buttons["bisonnotes.record.view-recordings"].waitForExistence(timeout: 20))
+        app.showRecordScreen()
         return app
     }
 
@@ -342,10 +373,13 @@ extension BisonNotesAIUITests {
 
         let offlineMethod = localSpeakerElement(LocalSpeakerLabelsTestID.offlineVBx, in: app)
         let experimentalMethod = localSpeakerElement(LocalSpeakerLabelsTestID.lsEEND, in: app)
+        let nemotronMethod = localSpeakerElement(LocalSpeakerLabelsTestID.nemotron3, in: app)
         XCTAssertTrue(offlineMethod.label.localizedCaseInsensitiveContains("Offline VBx"))
         XCTAssertTrue(experimentalMethod.label.localizedCaseInsensitiveContains("LS-EEND"))
+        XCTAssertTrue(nemotronMethod.label.localizedCaseInsensitiveContains("Nemotron 3"))
+        XCTAssertTrue(nemotronMethod.label.localizedCaseInsensitiveContains("Experimental"))
 
-        for copy in ["Recommended", "Experimental", "up to 10 speakers"] {
+        for copy in ["Recommended", "Experimental", "up to 8 speakers", "up to 10 speakers"] {
             XCTAssertTrue(
                 app.descendants(matching: .any)
                     .matching(NSPredicate(format: "label CONTAINS[c] %@", copy))
@@ -381,6 +415,20 @@ extension BisonNotesAIUITests {
 
 @MainActor
 extension XCUIApplication {
+    /// Scene storage restores the last tab and selection, so a launch can open
+    /// on any section. Go to Record explicitly instead of assuming it.
+    func showRecordScreen(file: StaticString = #filePath, line: UInt = #line) {
+        let viewRecordings = buttons["bisonnotes.record.view-recordings"]
+        if !viewRecordings.waitForExistence(timeout: 3) {
+            let recordSection = buttons.matching(
+                NSPredicate(format: "label == 'Record' OR identifier == 'bisonnotes.sidebar.record'")
+            ).firstMatch
+            XCTAssertTrue(recordSection.waitForExistence(timeout: 20), "The app never showed its sections", file: file, line: line)
+            navigateToSection("Record", file: file, line: line)
+        }
+        XCTAssertTrue(viewRecordings.waitForExistence(timeout: 20), "Record screen did not appear", file: file, line: line)
+    }
+
     func navigateToSection(
         _ name: String,
         file: StaticString = #filePath,
@@ -394,12 +442,23 @@ extension XCUIApplication {
 
         let sidebarIdentifier = "bisonnotes.sidebar.\(name.lowercased())"
         let sidebarItem = staticTexts.matching(identifier: sidebarIdentifier).firstMatch
+        if sidebarItem.waitForExistence(timeout: 1) {
+            sidebarItem.tap()
+            return
+        }
+
+        // A sidebar-adaptable TabView's sidebar, and iPhone Duo's vertical tab
+        // strip, expose each section as a button named after it rather than as
+        // a tab-bar button.
+        let sectionButton = buttons.matching(
+            NSPredicate(format: "label == %@ OR identifier == %@", name, sidebarIdentifier)
+        ).firstMatch
         XCTAssertTrue(
-            sidebarItem.waitForExistence(timeout: 8),
-            "Could not find \(name) in either the tab bar or adaptive sidebar.",
+            sectionButton.waitForExistence(timeout: 8),
+            "Could not find \(name) in the tab bar, sidebar or vertical tab strip.",
             file: file,
             line: line
         )
-        sidebarItem.tap()
+        sectionButton.tap()
     }
 }

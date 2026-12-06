@@ -15,7 +15,7 @@ struct MacAdvancedSettingsPane: View {
             title: "Advanced",
             subtitle: "Open background jobs, local troubleshooting, and app information."
         ) {
-            MacSettingsCard(title: "Background Processing", systemImage: "gearshape.2", tint: .blue) {
+            MacSettingsCard(title: "Background Processing", systemImage: "gearshape.2", tint: .bisonActionForeground) {
                 Text(
                     "Monitor transcription and summarization jobs without changing their state when this window closes."
                 )
@@ -29,6 +29,7 @@ struct MacAdvancedSettingsPane: View {
                     Label("Open Background Processing", systemImage: "arrow.up.forward.app")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.bisonPrimaryAction)
             }
 
             MacSettingsCard(title: "Diagnostics", systemImage: "stethoscope", tint: .orange) {
@@ -70,7 +71,7 @@ struct MacAdvancedSettingsPane: View {
                 .buttonStyle(.bordered)
             }
 
-            MacSettingsCard(title: "About", systemImage: "info.circle", tint: .indigo) {
+            MacSettingsCard(title: "About & Support", systemImage: "info.circle", tint: .indigo) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("BisonNotes AI")
@@ -94,6 +95,8 @@ struct MacAdvancedSettingsPane: View {
                     Label("Acknowledgements", systemImage: "hand.raised.fill")
                 }
                 .buttonStyle(.bordered)
+
+                BisonNotesSupportLinks()
             }
         }
         .sheet(isPresented: $showingAdvancedTroubleshooting) {

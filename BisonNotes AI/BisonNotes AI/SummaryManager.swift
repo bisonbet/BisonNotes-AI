@@ -117,36 +117,12 @@ class SummaryManager: ObservableObject {
         appCoordinator = coordinator
     }
 
-    func getAuthoritativeSummaryData() -> [EnhancedSummaryData] {
-        authoritativeCoreDataManager.getAllSummaryData()
+    func getAuthoritativeSummaryData() throws -> [EnhancedSummaryData] {
+        try authoritativeCoreDataManager.getAllSummaryData()
     }
 
     private var authoritativeCoreDataManager: CoreDataManager {
         appCoordinator?.coreDataManager ?? fallbackCoreDataManager
-    }
-
-    @discardableResult
-    private func persistSummaryIfPossible(_ summary: EnhancedSummaryData) -> EnhancedSummaryData? {
-        let coreDataManager = authoritativeCoreDataManager
-        guard let recordingId = summary.recordingId ?? coreDataManager.getRecording(url: summary.recordingURL)?.id else {
-            AppLog.shared.summarization(
-                "Cannot persist summary \(summary.id): no matching Core Data recording",
-                level: .error
-            )
-            return nil
-        }
-
-        do {
-            try coreDataManager.upsertSummary(
-                summary,
-                for: recordingId,
-                transcriptId: summary.transcriptId
-            )
-            return coreDataManager.getSummaryData(for: recordingId)
-        } catch {
-            AppLog.shared.summarization("Failed to persist summary \(summary.id): \(error)", level: .error)
-            return nil
-        }
     }
 
     @discardableResult
@@ -214,7 +190,7 @@ class SummaryManager: ObservableObject {
 
             do {
                 let transcriptId = legacySummary.transcriptId ?? recording.transcriptId
-                try coordinator.coreDataManager.upsertSummary(
+                _ = try coordinator.coreDataManager.upsertSummary(
                     legacySummary,
                     for: recordingId,
                     transcriptId: transcriptId
@@ -708,12 +684,54 @@ class SummaryManager: ObservableObject {
 
     // MARK: - Enhanced Summary Generation
 
-    func generateEnhancedSummary(from text: String, for recordingURL: URL, recordingName: String, recordingDate: Date, coordinator: AppDataCoordinator? = nil, engineName: String? = nil) async throws -> EnhancedSummaryData {
+    /// Transcripts at or under this many words are shown as-is instead of
+    /// being sent to a model.
+    nonisolated static let shownAsIsWordLimit = 50
+
+    /// Whether `text` is short enough to be shown as-is, so no prompt runs.
+    /// Regenerate uses this to hide the Summary Prompt picker for such
+    /// transcripts, since a chosen prompt would have nothing to change.
+    nonisolated static func isShownAsIs(_ text: String) -> Bool {
+        let words = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty && $0.count > 1 }
+        return words.count <= shownAsIsWordLimit
+    }
+
+    /// - Parameter promptTemplate: The Summary Prompt template for this summary
+    ///   (a regenerated summary's own, or one the user picked). Nil uses the
+    ///   default for new summaries. Ignored while the Summary Prompt beta is off.
+    func generateEnhancedSummary(
+        from text: String,
+        for recordingURL: URL,
+        recordingName: String,
+        recordingDate: Date,
+        coordinator: AppDataCoordinator? = nil,
+        engineName: String? = nil,
+        promptTemplate: SummaryPromptTemplate? = nil
+    ) async throws -> EnhancedSummaryData {
+        // Every prompt built below, in any engine, reads the composer resolved
+        // here through SummaryPromptComposer.current, so a settings change
+        // mid-run cannot mix prompts across chunks.
+        try await SummaryPromptComposer.withRequestSnapshot(template: promptTemplate) {
+            try await generateEnhancedSummaryInTemplateScope(
+                from: text,
+                for: recordingURL,
+                recordingName: recordingName,
+                recordingDate: recordingDate,
+                coordinator: coordinator,
+                engineName: engineName
+            )
+        }
+    }
+
+    private func generateEnhancedSummaryInTemplateScope(from text: String, for recordingURL: URL, recordingName: String, recordingDate: Date, coordinator: AppDataCoordinator?, engineName: String?) async throws -> EnhancedSummaryData {
         // Sync engine from settings before logging to avoid "No current engine set" warning
         syncCurrentEngineWithSettings()
         AppLog.shared.summarization("Starting enhanced summary generation using \(getCurrentEngineName())")
         AppLog.shared.summarization(
-            "Summary generation settings: detail=\(SummaryDetailLevel.current.displayName), comedy=\(ComedyMode.current.rawValue)",
+            "Summary generation settings: detail=\(SummaryPromptComposer.current.detailLevel.displayName), "
+                + "comedy=\(SummaryPromptComposer.current.effectiveComedyMode.rawValue), "
+                + SummaryPromptComposer.current.logDescription,
             level: .debug
         )
 
@@ -724,7 +742,7 @@ class SummaryManager: ObservableObject {
             .filter { !$0.isEmpty && $0.count > 1 }
 
         // If transcript has 50 words or less, return it as-is as the summary
-        if words.count <= 50 {
+        if Self.isShownAsIs(text) {
             AppLog.shared.summarization("Transcript has 50 words or less (\(words.count) words) - returning transcript as-is")
 
             let shortTranscriptSummary = EnhancedSummaryData(
@@ -737,7 +755,8 @@ class SummaryManager: ObservableObject {
                 titles: [],
                 contentType: .general,
                 aiEngine: "Local Processing",
-                aiModel: "Short Transcript (Displayed As-Is)",
+                aiModel: EnhancedSummaryData.shortTranscriptModelName,
+                promptTemplate: nil, // No model prompt was used
                 originalLength: words.count,
                 processingTime: Date().timeIntervalSince(startTime)
             )
@@ -844,10 +863,14 @@ class SummaryManager: ObservableObject {
 
         let processingTime = Date().timeIntervalSince(startTime)
 
+        // A recording type chosen through the Summary Prompt (Personal Notes,
+        // Business Meeting) replaces the automatic guess everywhere below.
+        let contentType = SummaryPromptComposer.current.declaredContentType ?? result.contentType
+
         // Generate intelligent recording name using AI analysis
         let intelligentName = generateIntelligentRecordingName(
             from: text,
-            contentType: result.contentType,
+            contentType: contentType,
             tasks: result.tasks,
             reminders: result.reminders,
             titles: result.titles
@@ -864,9 +887,10 @@ class SummaryManager: ObservableObject {
             tasks: result.tasks,
             reminders: result.reminders,
             titles: result.titles,
-            contentType: result.contentType,
+            contentType: contentType,
             aiEngine: engine.engineType,
             aiModel: engine.metadataName,
+            promptTemplate: SummaryPromptComposer.current.template,
             originalLength: text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.count,
             processingTime: processingTime
         )
@@ -884,7 +908,7 @@ class SummaryManager: ObservableObject {
                 from: recordingName,
                 recordingURL: recordingURL,
                 transcript: text,
-                contentType: result.contentType,
+                contentType: contentType,
                 tasks: result.tasks,
                 reminders: result.reminders,
                 titles: result.titles,
@@ -896,8 +920,8 @@ class SummaryManager: ObservableObject {
         AppLog.shared.summarization("Summary length: \(result.summary.count) characters", level: .debug)
         AppLog.shared.summarization("Tasks extracted: \(result.tasks.count)", level: .debug)
         AppLog.shared.summarization("Reminders extracted: \(result.reminders.count)", level: .debug)
-        AppLog.shared.summarization("Content type: \(result.contentType.rawValue)", level: .debug)
-        AppLog.shared.summarization("Recording name: '\(finalRecordingName)'", level: .debug)
+        AppLog.shared.summarization("Content type: \(contentType.rawValue)", level: .debug)
+        AppLog.shared.summarization("Recording name: \(LogPrivacy.describe(finalRecordingName))", level: .debug)
         AppLog.shared.summarization("Quality score: \(qualityReport.formattedScore)", level: .debug)
 
         return enhancedSummary
@@ -943,7 +967,7 @@ class SummaryManager: ObservableObject {
             .filter { !$0.isEmpty && $0.count > 1 }
 
         // If transcript has 50 words or less, return it as-is as the summary
-        if words.count <= 50 {
+        if Self.isShownAsIs(text) {
             AppLog.shared.summarization("Transcript has 50 words or less (\(words.count) words) - returning transcript as-is")
 
             let shortTranscriptSummary = EnhancedSummaryData(
@@ -956,7 +980,8 @@ class SummaryManager: ObservableObject {
                 titles: [],
                 contentType: .general,
                 aiEngine: "Local Processing",
-            aiModel: "Short Transcript (Displayed As-Is)",
+            aiModel: EnhancedSummaryData.shortTranscriptModelName,
+                promptTemplate: nil, // No model prompt was used
                 originalLength: words.count,
                 processingTime: Date().timeIntervalSince(startTime)
             )
@@ -1004,6 +1029,7 @@ class SummaryManager: ObservableObject {
             contentType: contentType,
             aiEngine: "Local Processing",
             aiModel: "Basic Extraction",
+            promptTemplate: nil, // No model prompt was used
             originalLength: text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.count,
             processingTime: processingTime
         )
@@ -1032,7 +1058,7 @@ class SummaryManager: ObservableObject {
         AppLog.shared.summarization("Basic summary with extraction completed")
         AppLog.shared.summarization("Tasks extracted: \(tasks.count)", level: .debug)
         AppLog.shared.summarization("Reminders extracted: \(reminders.count)", level: .debug)
-        AppLog.shared.summarization("Recording name: '\(finalRecordingName)'", level: .debug)
+        AppLog.shared.summarization("Recording name: \(LogPrivacy.describe(finalRecordingName))", level: .debug)
         AppLog.shared.summarization("Quality score: \(qualityReport.formattedScore)", level: .debug)
 
         return enhancedSummary
@@ -1087,7 +1113,7 @@ class SummaryManager: ObservableObject {
         // Select top sentences based on boosted importance score
         let topSentences = scoredSentences
             .sorted { $0.score > $1.score }
-            .prefix(SummaryDetailLevel.current.basicSentenceLimit)
+            .prefix(SummaryPromptComposer.current.detailLevel.basicSentenceLimit)
             .map { $0.sentence }
 
         if topSentences.isEmpty {
@@ -1182,7 +1208,7 @@ class SummaryManager: ObservableObject {
         // Validate and fix the generated name
         let validatedName = RecordingNameGenerator.validateAndFixRecordingName(generatedName, originalName: "Recording")
 
-        AppLog.shared.summarization("Generated name: '\(validatedName)'", level: .debug)
+        AppLog.shared.summarization("Generated name: \(LogPrivacy.describe(validatedName))", level: .debug)
         return validatedName
     }
 
@@ -1194,7 +1220,10 @@ class SummaryManager: ObservableObject {
 
         // Only update if the new name is different and meaningful
         if newName != oldName && !newName.isEmpty && newName != "Recording" {
-            AppLog.shared.summarization("Updating name from '\(oldName)' to '\(newName)'", level: .debug)
+            AppLog.shared.summarization(
+                "Updating recording name (\(LogPrivacy.describe(oldName)) to \(LogPrivacy.describe(newName)))",
+                level: .debug
+            )
             if let coordinator = coordinator {
                 try await updateRecordingName(from: oldName, to: newName, recordingURL: recordingURL, coordinator: coordinator)
             } else {
@@ -1207,12 +1236,19 @@ class SummaryManager: ObservableObject {
     }
 
     private func updateRecordingName(from oldName: String, to newName: String, recordingURL: URL, coordinator: AppDataCoordinator) async throws {
-        AppLog.shared.summarization("Starting file rename process: '\(oldName)' -> '\(newName)'", level: .debug)
+        AppLog.shared.summarization(
+            "Starting file rename process: \(LogPrivacy.describe(oldName)) -> \(LogPrivacy.describe(newName))",
+            level: .debug
+        )
 
         // Get the recording from Core Data using the coordinator
-        guard let recordingEntry = coordinator.getRecording(url: recordingURL),
+        guard let recordingEntry = try coordinator.coreDataManager.fetchRecording(url: recordingURL),
               let recordingId = recordingEntry.id else {
-            AppLog.shared.summarization("Could not find recording in Core Data for file: \(recordingURL.lastPathComponent)", level: .error)
+            AppLog.shared.summarization(
+                "Could not find recording in Core Data for file: "
+                    + "\(LogPrivacy.fileReference(recordingURL.lastPathComponent))",
+                level: .error
+            )
             return
         }
 
@@ -1220,7 +1256,7 @@ class SummaryManager: ObservableObject {
 
         // Use the Core Data workflow manager to update the recording name
         // This will handle both the Core Data update and file renaming
-        coordinator.updateRecordingName(recordingId: recordingId, newName: newName)
+        try coordinator.updateRecordingName(recordingId: recordingId, newName: newName)
 
         AppLog.shared.summarization("Recording name updated using Core Data workflow", level: .debug)
 
@@ -1263,8 +1299,8 @@ class SummaryManager: ObservableObject {
         return issues
     }
 
-    func getSummaryStatistics() -> SummaryStatistics {
-        let summaries = getAuthoritativeSummaryData()
+    func getSummaryStatistics() throws -> SummaryStatistics {
+        let summaries = try getAuthoritativeSummaryData()
         let totalSummaries = summaries.count
         let averageConfidence = summaries.isEmpty ? 0.0 : summaries.map { $0.confidence }.reduce(0, +) / Double(totalSummaries)
         let averageCompressionRatio = summaries.isEmpty ? 0.0 : summaries.map { $0.compressionRatio }.reduce(0, +) / Double(totalSummaries)

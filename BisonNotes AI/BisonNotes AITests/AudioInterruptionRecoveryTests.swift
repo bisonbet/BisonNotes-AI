@@ -16,13 +16,21 @@ private final class ScriptedAudioSessionController: AudioSessionControlling {
     var activeCalls: [Bool] = []
     var categoryCalls: [AVAudioSession.Category] = []
     var activationErrors: [Error] = []
+    var deactivationGate: RecoveryGate?
+    private(set) var deactivationStarted = false
+    var categoryGate: RecoveryGate?
+    private(set) var categoryChangeStarted = false
 
-    func setCategory(
+    func setCategoryOffMainThread(
         _ category: AVAudioSession.Category,
         mode: AVAudioSession.Mode,
         options: AVAudioSession.CategoryOptions
-    ) throws {
+    ) async throws {
         categoryCalls.append(category)
+        if let categoryGate {
+            categoryChangeStarted = true
+            await categoryGate.wait()
+        }
         self.category = category
         categoryOptions = options
     }
@@ -40,6 +48,16 @@ private final class ScriptedAudioSessionController: AudioSessionControlling {
         if active, !activationErrors.isEmpty {
             throw activationErrors.removeFirst()
         }
+    }
+
+    // Records into the same script, so a test asserting on `activeCalls` does not
+    // care which form the manager reached for.
+    func setActiveOffMainThread(_ active: Bool, options: AVAudioSession.SetActiveOptions) async throws {
+        if !active, let deactivationGate {
+            deactivationStarted = true
+            await deactivationGate.wait()
+        }
+        try setActive(active, options: options)
     }
 }
 
@@ -289,10 +307,109 @@ final class AudioInterruptionRecoveryTests: XCTestCase {
         )
     }
 
-    func testManagerMissingConfigurationFailsAndRecoveryNeverDeactivatesAsRetryPrelude() {
+    /// A declined or unanswered call ends while the app is backgrounded. iOS
+    /// refuses to activate a non-mixable session there (`'!int'`), so the
+    /// recovery must ask for the mixable recording session or it can never
+    /// resume; this is the 560557684 loop that terminated a 14-minute recording.
+    func testBackgroundRecoveryActivatesAMixableSession() {
+        let cannotInterruptOthers = AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue
+        XCTAssertEqual(cannotInterruptOthers, 560_557_684)
+
+        XCTAssertTrue(AudioActivationFailure.recoveryShouldMixWithOthers(
+            appIsBackgrounding: true,
+            previousFailureCode: nil
+        ))
+        XCTAssertTrue(AudioActivationFailure.recoveryShouldMixWithOthers(
+            appIsBackgrounding: false,
+            previousFailureCode: cannotInterruptOthers
+        ))
+        XCTAssertFalse(AudioActivationFailure.recoveryShouldMixWithOthers(
+            appIsBackgrounding: false,
+            previousFailureCode: nil
+        ))
+        XCTAssertFalse(AudioActivationFailure.recoveryShouldMixWithOthers(
+            appIsBackgrounding: false,
+            previousFailureCode: AVAudioSession.ErrorCode.isBusy.rawValue
+        ))
+    }
+
+    func testMixablePreparedRecoveryIsStillARecordingSession() async throws {
+        let controller = ScriptedAudioSessionController()
+        let manager = EnhancedAudioSessionManager(audioSessionController: controller)
+
+        let generation = try await manager.prepareBackgroundRecordingForRecovery(mixWithOthers: true)
+        XCTAssertTrue(controller.categoryOptions.contains(.mixWithOthers))
+        // Keep-alive and stale deactivation must still treat it as a recording.
+        XCTAssertTrue(manager.isOwnedByRecording)
+
+        try await manager.activatePreparedSession(for: generation)
+        XCTAssertEqual(controller.activeCalls, [true])
+        XCTAssertEqual(manager.currentConfiguration?.backgroundRecording, true)
+        XCTAssertEqual(manager.currentConfiguration?.options.contains(.mixWithOthers), true)
+        XCTAssertTrue(manager.isBackgroundRecordingEnabled)
+
+        _ = try await manager.prepareBackgroundRecordingForRecovery(mixWithOthers: false)
+        XCTAssertFalse(controller.categoryOptions.contains(.mixWithOthers))
+    }
+
+    /// A stop that lands between preparation and the end of activation must be
+    /// seen after the activation await, and the live session handed back.
+    func testRecoveryIntentSurvivesFromPreparationThroughActivation() async throws {
+        let controller = ScriptedAudioSessionController()
+        let manager = EnhancedAudioSessionManager(audioSessionController: controller)
+        var stillWanted = true
+
+        let generation = try await manager.prepareBackgroundRecordingForRecovery(
+            mixWithOthers: true,
+            isStillWanted: { stillWanted }
+        )
+        stillWanted = false
+
+        do {
+            try await manager.activatePreparedSession(for: generation)
+            XCTFail("An abandoned recovery must not claim the session")
+        } catch {
+            XCTAssertEqual(error as? AudioSessionTransitionError, .superseded)
+        }
+        XCTAssertEqual(controller.activeCalls, [true, false])
+        XCTAssertNil(manager.currentConfiguration)
+        XCTAssertFalse(manager.isOwnedByRecording)
+    }
+
+    /// Foregrounding a recording that recovered in the background puts it back
+    /// on the exclusive session without deactivating the live session.
+    func testForegroundRestoresTheExclusiveSessionAfterMixableRecovery() async throws {
+        let controller = ScriptedAudioSessionController()
+        let manager = EnhancedAudioSessionManager(audioSessionController: controller)
+
+        let generation = try await manager.prepareBackgroundRecordingForRecovery(mixWithOthers: true)
+        // Prepared but not active: nothing is recording on the mixable session yet.
+        let restoredBeforeActivation = await manager.restoreExclusiveRecordingAfterBackgroundRecovery()
+        XCTAssertFalse(restoredBeforeActivation)
+        try await manager.activatePreparedSession(for: generation)
+        XCTAssertTrue(manager.isUsingMixableRecoveryRecording)
+
+        let restored = await manager.restoreExclusiveRecordingAfterBackgroundRecovery()
+
+        XCTAssertTrue(restored)
+        XCTAssertFalse(controller.categoryOptions.contains(.mixWithOthers))
+        XCTAssertEqual(controller.activeCalls, [true], "Restoring must not deactivate the recording session")
+        XCTAssertFalse(manager.isUsingMixableRecoveryRecording)
+        XCTAssertFalse(manager.isMixedAudioEnabled)
+        XCTAssertTrue(manager.isOwnedByRecording)
+
+        // Already exclusive: nothing to do.
+        let restoredAgain = await manager.restoreExclusiveRecordingAfterBackgroundRecovery()
+        XCTAssertFalse(restoredAgain)
+    }
+
+    func testManagerMissingConfigurationFailsAndRecoveryNeverDeactivatesAsRetryPrelude() async {
         let missingController = ScriptedAudioSessionController()
         let missingManager = EnhancedAudioSessionManager(audioSessionController: missingController)
-        XCTAssertThrowsError(try missingManager.activatePreparedSession()) { error in
+        do {
+            try await missingManager.activatePreparedSession()
+            XCTFail("A manager with no configuration must not claim the session")
+        } catch {
             XCTAssertEqual(error as? AudioSessionRecoveryError, .missingConfiguration)
         }
         XCTAssertTrue(missingController.activeCalls.isEmpty)
@@ -304,9 +421,87 @@ final class AudioInterruptionRecoveryTests: XCTestCase {
         let manager = EnhancedAudioSessionManager(audioSessionController: controller)
         manager.currentConfiguration = .backgroundRecording
 
-        XCTAssertThrowsError(try manager.activatePreparedSession())
+        do {
+            try await manager.activatePreparedSession()
+            XCTFail("A failed activation must be reported, not swallowed")
+        } catch {
+            // The underlying session error reaches the recovery coordinator unchanged.
+        }
         XCTAssertEqual(controller.activeCalls, [true])
         XCTAssertFalse(controller.activeCalls.contains(false))
+    }
+
+    func testStaleDeactivationCannotClearANewerAudioSessionConfiguration() async throws {
+        let controller = ScriptedAudioSessionController()
+        let deactivationGate = RecoveryGate()
+        controller.deactivationGate = deactivationGate
+        let manager = EnhancedAudioSessionManager(audioSessionController: controller)
+        manager.currentConfiguration = .backgroundRecording
+        manager.isConfigured = true
+        manager.isBackgroundRecordingEnabled = true
+
+        let deactivation = Task { @MainActor in
+            try? await manager.deactivateSession()
+        }
+        while !controller.deactivationStarted {
+            await Task.yield()
+        }
+
+        try await manager.configureStandardRecording()
+        deactivationGate.release()
+        await deactivation.value
+
+        XCTAssertTrue(manager.isConfigured)
+        XCTAssertEqual(manager.currentConfiguration?.mode.rawValue, AVAudioSession.Mode.voiceChat.rawValue)
+        XCTAssertFalse(manager.isBackgroundRecordingEnabled)
+        XCTAssertEqual(controller.activeCalls, [true, false])
+    }
+
+    /// Closing the player while its category change is still in flight queues
+    /// the deactivation first. The playback transition must notice it was
+    /// superseded before activating, or the exclusive session stays live with
+    /// no player behind it and other apps' audio stays interrupted.
+    func testStoppingDuringThePlaybackCategoryChangeNeverActivatesAfterTheDeactivation() async {
+        await assertNoActivationAfterStopDuringCategoryChange { manager in
+            try await manager.configurePlaybackSession()
+        }
+    }
+
+    func testStoppingDuringTheBackgroundProcessingCategoryChangeNeverActivatesAfterTheDeactivation() async {
+        await assertNoActivationAfterStopDuringCategoryChange { manager in
+            try await manager.configureBackgroundProcessingSession()
+        }
+    }
+
+    private func assertNoActivationAfterStopDuringCategoryChange(
+        _ configure: @escaping @MainActor (EnhancedAudioSessionManager) async throws -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let controller = ScriptedAudioSessionController()
+        let categoryGate = RecoveryGate()
+        controller.categoryGate = categoryGate
+        let manager = EnhancedAudioSessionManager(audioSessionController: controller)
+
+        let configuration = Task { @MainActor () -> Error? in
+            do {
+                try await configure(manager)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        while !controller.categoryChangeStarted {
+            await Task.yield()
+        }
+
+        try? await manager.deactivateSession()
+        categoryGate.release()
+        let error = await configuration.value
+
+        XCTAssertTrue(error is AudioSessionTransitionError, "Expected the configuration to be superseded, got \(String(describing: error))", file: file, line: line)
+        XCTAssertEqual(controller.activeCalls, [false], file: file, line: line)
+        XCTAssertFalse(manager.isConfigured, file: file, line: line)
     }
 
     func testActivationOrderingIsStopFinalizeThenActivateThenContinuation() async {
@@ -473,6 +668,64 @@ final class AudioInterruptionRecoveryTests: XCTestCase {
         } else {
             XCTFail("The watchdog reconciled a recording while a call was still active")
         }
+    }
+
+    /// Unanswered call sent to Live Voicemail while backgrounded: the ring's
+    /// interruption ends (with `.shouldResume`) while CallKit still reports the
+    /// call, and the call itself ends seconds later. The `.ended` must be held
+    /// and replayed by the call's end; dropping it left the recording stopped
+    /// until the user opened the app.
+    func testInterruptionEndedDuringAnActiveCallIsReplayedWhenTheCallEndsInBackground() async {
+        let viewModel = AudioRecorderViewModel(audioSessionManager: EnhancedAudioSessionManager())
+        let sessionID = UUID()
+        let callID = UUID()
+        let interruptionStartedAt = Date().addingTimeInterval(-25)
+        let callStartedAt = Date().addingTimeInterval(-5)
+        viewModel.recordingSessionID = sessionID
+        viewModel.recoveryCoordinator.beginRecordingSession(sessionID)
+        viewModel.recordingIntentActive = true
+        viewModel.appIsBackgrounding = true
+        viewModel.isInInterruption = true
+        viewModel.interruptionEndHandled = false
+        viewModel.interruptionRecordingURL = URL(fileURLWithPath: "/tmp/recording.m4a")
+        viewModel.recordingState = .interrupted(reason: .phoneCall, startedAt: interruptionStartedAt)
+        viewModel.callInterruptionTracker.observeStart(id: callID, at: callStartedAt)
+
+        viewModel.handleAudioInterruption(type: .ended, shouldResume: true)
+
+        XCTAssertEqual(viewModel.pendingInterruptionEndShouldResume, true, "The ended event is held, not dropped")
+        XCTAssertTrue(viewModel.isInInterruption)
+        XCTAssertFalse(viewModel.interruptionEndHandled)
+
+        let startedAt = viewModel.callInterruptionTracker.observeEnd(id: callID)
+        await viewModel.handleCallEnded(callStartedAt: startedAt, endedAt: Date())
+        viewModel.stopInterruptionWatchdog()
+
+        XCTAssertNil(viewModel.pendingInterruptionEndShouldResume)
+        XCTAssertTrue(viewModel.interruptionEndHandled, "The call's end replayed the held event")
+        XCTAssertFalse(viewModel.isInInterruption)
+        XCTAssertNil(viewModel.deferredCallDuration, "A short call resumes without the long-call prompt")
+    }
+
+    /// Without a held `.ended`, a background call end still defers to the
+    /// interruption-ended and foreground handlers, as before.
+    func testBackgroundCallEndWithoutAHeldInterruptionEndStillDefers() async {
+        let viewModel = AudioRecorderViewModel(audioSessionManager: EnhancedAudioSessionManager())
+        let sessionID = UUID()
+        viewModel.recordingSessionID = sessionID
+        viewModel.recoveryCoordinator.beginRecordingSession(sessionID)
+        viewModel.recordingIntentActive = true
+        viewModel.appIsBackgrounding = true
+        viewModel.isInInterruption = true
+        viewModel.interruptionEndHandled = false
+        viewModel.interruptionRecordingURL = URL(fileURLWithPath: "/tmp/recording.m4a")
+        viewModel.recordingState = .interrupted(reason: .phoneCall, startedAt: Date().addingTimeInterval(-7))
+
+        await viewModel.handleCallEnded(callStartedAt: nil, endedAt: Date())
+
+        XCTAssertNotNil(viewModel.deferredCallDuration)
+        XCTAssertTrue(viewModel.isInInterruption)
+        XCTAssertFalse(viewModel.interruptionEndHandled)
     }
 
     /// A reclaim task is suspended across validation and export, and the parked

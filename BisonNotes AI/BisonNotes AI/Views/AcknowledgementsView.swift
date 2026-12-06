@@ -76,7 +76,7 @@ struct AcknowledgementsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") { dismiss() }
+                    SheetDoneButton { dismiss() }
                 }
             }
             #endif
@@ -213,6 +213,20 @@ struct AcknowledgementsView: View {
             Link(
                 "Offline VBx / Pyannote Core ML assets — CC BY 4.0 parent Pyannote; FluidAudio SDK Apache 2.0",
                 destination: URL(string: "https://huggingface.co/FluidInference/speaker-diarization-coreml")!
+            )
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Link(
+                "Nemotron 3 Diarization Core ML assets — NVIDIA, OpenMDW License 1.1",
+                destination: URL(string: "https://huggingface.co/FluidInference/nemotron-3-diarization-coreml")!
+            )
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Link(
+                "Nemotron 3 Diarization model card — NVIDIA",
+                destination: URL(string: "https://huggingface.co/nvidia/Nemotron-3-Diarization")!
             )
             .font(.caption)
             .fixedSize(horizontal: false, vertical: true)

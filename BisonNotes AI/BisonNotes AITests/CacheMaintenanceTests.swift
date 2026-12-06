@@ -675,6 +675,24 @@ final class CacheMaintenanceTests: XCTestCase {
         XCTAssertFalse(contents.contains("line 0\n"))
     }
 
+    /// Appends only compact past the byte ceiling, so a quiet log under it never
+    /// applied its line cap or aged anything out. `enforceBudgets` applies all three.
+    func testEnforceBudgetsAppliesAgeAndLineCapsUnderTheByteCeiling() throws {
+        let url = makeTempLogURL()
+        let now = Date()
+        let stamp = { (age: TimeInterval) in ISO8601DateFormatter().string(from: now.addingTimeInterval(-age)) }
+        let lines = ["[\(stamp(90 * 86_400))] [ERROR] [General] august"]
+            + (0..<6).map { "[\(stamp(TimeInterval(60 - $0)))] [INFO] [General] recent \($0)" }
+        try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+
+        PersistentLogFile(url: url, maxLines: 4, maxBytes: 1_000_000, maxAge: LogTrimPolicy.maximumLineAge)
+            .enforceBudgets(now: now)
+
+        let kept = try String(contentsOf: url, encoding: .utf8)
+            .components(separatedBy: "\n").filter { !$0.isEmpty }
+        XCTAssertEqual(kept, Array(lines.suffix(4)))
+    }
+
     // MARK: - Diagnostic export naming
 
     /// `TemporaryFileCleanupService` deletes by name, so the predicate has to be
@@ -695,5 +713,64 @@ private actor Counter {
     func increment() -> Int {
         value += 1
         return value
+    }
+}
+
+/// The temporary-file sweep deletes by name and age alone, so anything a
+/// deferred recovery snapshot still claims has to be exempted from it. A
+/// `merge_backup_*.m4a` recorded as a recovery input is the only surviving copy
+/// of the original first segment when both halves of the merge swap failed, and
+/// sweeping it six hours later destroyed audio reclamation was going to retrieve.
+@MainActor
+final class DeferredRecoveryClaimTests: XCTestCase {
+    private func claims(_ json: String) -> Set<String> {
+        TemporaryFileCleanupService.recoveryClaimedFilenames(
+            fromSnapshot: Data(json.utf8)
+        )
+    }
+
+    func testClaimsEveryFilenameInAMultiEntryStore() {
+        let names = claims("""
+        {"entries":[
+          {"mainRecordingFilename":"a.m4a","segmentFilenames":["a.m4a","a_seg2.m4a"],"currentSegmentIndex":1},
+          {"mainRecordingFilename":"b.m4a","segmentFilenames":["merge_backup_XYZ.m4a"],"currentSegmentIndex":0}
+        ]}
+        """)
+
+        XCTAssertEqual(names, ["a.m4a", "a_seg2.m4a", "b.m4a", "merge_backup_XYZ.m4a"])
+    }
+
+    /// Builds that wrote one bare snapshot still decode, so their claims must
+    /// still be honored after an upgrade.
+    func testClaimsFilenamesInALegacyBareSnapshot() {
+        let names = claims("""
+        {"mainRecordingFilename":"old.m4a","segmentFilenames":["merge_backup_LEGACY.m4a"],"currentSegmentIndex":0}
+        """)
+
+        XCTAssertEqual(names, ["old.m4a", "merge_backup_LEGACY.m4a"])
+    }
+
+    /// An unreadable or unrecognized snapshot must claim nothing rather than
+    /// throwing, so the sweep falls back to its previous age-only behavior
+    /// instead of stranding every temporary file on disk.
+    func testUnreadableOrUnknownSnapshotClaimsNothing() {
+        XCTAssertTrue(claims("not json at all").isEmpty)
+        XCTAssertTrue(claims("{\"unexpected\":\"shape\"}").isEmpty)
+        XCTAssertTrue(claims("[]").isEmpty)
+        XCTAssertTrue(
+            TemporaryFileCleanupService.recoveryClaimedFilenames(fromSnapshot: Data()).isEmpty
+        )
+    }
+
+    /// A malformed entry must not discard the claims of its siblings.
+    func testOneMalformedEntryDoesNotDropOtherClaims() {
+        let names = claims("""
+        {"entries":[
+          {"segmentFilenames":[1,2,3]},
+          {"mainRecordingFilename":"survivor.m4a"}
+        ]}
+        """)
+
+        XCTAssertEqual(names, ["survivor.m4a"])
     }
 }

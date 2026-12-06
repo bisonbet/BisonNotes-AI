@@ -63,7 +63,7 @@ struct GoogleAIStudioSettingsView: View {
                             .font(.headline)
 
                         Slider(value: $temperature, in: 0.0...1.0, step: 0.1)
-                            .accentColor(.blue)
+                            .accentColor(.bisonActionForeground)
 
                         Text("Controls randomness (0.0 = deterministic, 1.0 = very random)")
                             .font(.caption)
@@ -125,18 +125,18 @@ struct GoogleAIStudioSettingsView: View {
             .nativeMacSettingsFormStyle()
             .scrollContentBackground(.hidden)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("Google AI Studio")
+            .settingsPaneNavigationTitle("Google AI Studio")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
 #if !os(macOS)
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") {
+                    SheetCancelButton {
                         dismiss()
                     }
                 }
 
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Save") {
+                    SheetConfirmButton(title: "Save") {
                         saveSettings()
                     }
                     .disabled(apiKey.isEmpty)

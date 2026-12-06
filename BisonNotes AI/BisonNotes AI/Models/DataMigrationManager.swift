@@ -25,6 +25,10 @@ class DataMigrationManager: ObservableObject {
     }
 
     func performDataMigration() async {
+        guard persistenceController.storeState.isOperational else {
+            AppLog.shared.dataMigration("Data migration withheld: local storage is unavailable", level: .fault)
+            return
+        }
         AppLog.shared.dataMigration("Starting data migration")
         migrationStatus = "Starting migration..."
         migrationProgress = 0.0
@@ -264,7 +268,11 @@ class DataMigrationManager: ObservableObject {
             summaryEntry.recordingId = recordingEntry.id
             summaryEntry.transcriptId = summary.transcriptId
             summaryEntry.generatedAt = summary.generatedAt
-            summaryEntry.aiMethod = SummaryMetadataCodec.encode(aiEngine: summary.aiEngine, aiModel: summary.aiModel)
+            summaryEntry.aiMethod = SummaryMetadataCodec.encode(
+                aiEngine: summary.aiEngine,
+                aiModel: summary.aiModel,
+                promptTemplate: summary.promptTemplate
+            )
             summaryEntry.processingTime = summary.processingTime
             summaryEntry.confidence = summary.confidence
             summaryEntry.summary = summary.summary

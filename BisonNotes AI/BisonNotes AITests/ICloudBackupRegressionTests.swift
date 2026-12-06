@@ -80,7 +80,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
         let localOnlyId = try createCompleteRecording(named: "Local Only")
         try appCoordinator.coreDataManager.updateCloudSyncDisabled(for: localOnlyId, disabled: true)
 
-        let selection = iCloudStorageManager.backupSourceSelection(from: appCoordinator.coreDataManager)
+        let selection = try iCloudStorageManager.backupSourceSelection(from: appCoordinator.coreDataManager)
 
         XCTAssertEqual(selection.excludedRecordingIds, Set([localOnlyId]))
         XCTAssertTrue(selection.recordings.contains { $0.id == syncableId })
@@ -147,7 +147,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
         let recordingId = try createCompleteRecording(named: "Delete Me")
         let iCloudManager = SummaryManager.shared.getiCloudManager()
 
-        appCoordinator.deleteRecording(id: recordingId)
+        try appCoordinator.deleteRecording(id: recordingId)
 
         XCTAssertNil(appCoordinator.coreDataManager.getRecording(id: recordingId))
         XCTAssertNil(appCoordinator.coreDataManager.getTranscript(for: recordingId))
@@ -158,7 +158,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
     func testDeletingImportedRecordingWithoutTranscriptQueuesRecordingTombstone() throws {
         let audioURL = tempDirectory.appendingPathComponent("orphan-import.m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        let recordingId = appCoordinator.addRecording(
+        let recordingId = try appCoordinator.addRecording(
             url: audioURL,
             name: "Orphan Imported Transcript",
             date: Date(),
@@ -172,7 +172,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
 
         XCTAssertNil(appCoordinator.getTranscript(for: recordingId))
 
-        appCoordinator.deleteRecording(id: recordingId)
+        try appCoordinator.deleteRecording(id: recordingId)
 
         XCTAssertNil(appCoordinator.getRecording(id: recordingId))
         XCTAssertEqual(
@@ -215,7 +215,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
         let iCloudManager = SummaryManager.shared.getiCloudManager()
         XCTAssertEqual(iCloudManager.pendingCloudDeletionCountForTesting, 0)
 
-        let fixed = appCoordinator.fixIncompletelyDeletedRecordings()
+        let fixed = try appCoordinator.fixIncompletelyDeletedRecordings()
 
         XCTAssertEqual(fixed, 1)
         XCTAssertNil(appCoordinator.coreDataManager.getRecording(id: recordingId))
@@ -239,6 +239,64 @@ final class ICloudBackupRegressionTests: XCTestCase {
         XCTAssertEqual(iCloudManager.pendingSummaryRemovalCountForTesting, 1)
     }
 
+    func testInboundTombstoneForSupersededSummaryHandsLinkToNewerSibling() throws {
+        // Another device regenerated: the new summary has already been restored
+        // here, but the recording still points at the old one when its tombstone
+        // is applied. The row must never read as "no summary" in between.
+        let recordingId = try createCompleteRecording(named: "Regenerated Elsewhere")
+        let coreData = appCoordinator.coreDataManager
+        let recording = try XCTUnwrap(coreData.getRecording(id: recordingId))
+        let oldSummary = try XCTUnwrap(recording.summary)
+        let oldSummaryId = try XCTUnwrap(oldSummary.id)
+        let oldGeneratedAt = try XCTUnwrap(oldSummary.generatedAt)
+
+        let context = coreData.managedObjectContext
+        let newer = SummaryEntry(context: context)
+        let newerId = UUID()
+        newer.id = newerId
+        newer.recordingId = recordingId
+        newer.recording = recording
+        newer.summary = "Regenerated summary"
+        newer.generatedAt = oldGeneratedAt.addingTimeInterval(60)
+        recording.summary = oldSummary
+        recording.summaryId = oldSummaryId
+        try context.save()
+
+        try coreData.deleteSummary(id: oldSummaryId, enqueueCloudDeletion: false)
+
+        let refreshed = try XCTUnwrap(coreData.getRecording(id: recordingId))
+        XCTAssertEqual(refreshed.summaryId, newerId)
+        XCTAssertEqual(refreshed.summary?.id, newerId)
+        XCTAssertEqual(refreshed.summaryStatus, ProcessingStatus.completed.rawValue)
+        XCTAssertTrue(refreshed.hasStoredSummary)
+    }
+
+    func testDeletingNewestSummaryDoesNotRelinkAnOlderDuplicate() throws {
+        let recordingId = try createCompleteRecording(named: "Older Duplicate")
+        let coreData = appCoordinator.coreDataManager
+        let recording = try XCTUnwrap(coreData.getRecording(id: recordingId))
+        let current = try XCTUnwrap(recording.summary)
+        let currentId = try XCTUnwrap(current.id)
+        let currentGeneratedAt = try XCTUnwrap(current.generatedAt)
+
+        let context = coreData.managedObjectContext
+        let older = SummaryEntry(context: context)
+        older.id = UUID()
+        older.recordingId = recordingId
+        older.recording = recording
+        older.summary = "Stale duplicate"
+        older.generatedAt = currentGeneratedAt.addingTimeInterval(-60)
+        recording.summary = current
+        recording.summaryId = currentId
+        try context.save()
+
+        try coreData.deleteSummary(id: currentId, enqueueCloudDeletion: false)
+
+        let refreshed = try XCTUnwrap(coreData.getRecording(id: recordingId))
+        XCTAssertNil(refreshed.summaryId)
+        XCTAssertEqual(refreshed.summaryStatus, ProcessingStatus.notStarted.rawValue)
+    }
+
     func testDeletingTranscriptIndependentlyKeepsRecordingAndSummary() async throws {
         let recordingId = try createCompleteRecording(named: "Delete Transcript Only")
         let transcriptId = try XCTUnwrap(appCoordinator.getTranscript(for: recordingId)?.id)
@@ -256,6 +314,57 @@ final class ICloudBackupRegressionTests: XCTestCase {
         XCTAssertNil(summary.transcript)
         XCTAssertNil(summary.transcriptId)
         XCTAssertEqual(iCloudManager.pendingTranscriptRemovalCountForTesting, 1)
+    }
+
+    /// A transcript cleanup checkpoint holds that transcript's cleaned text, so
+    /// every way of deleting the transcript or its recording removes it.
+    func testDeletingTranscriptOrRecordingDiscardsItsCleanupCheckpoint() async throws {
+        func writeCheckpoint(for recordingId: UUID) throws -> URL {
+            let url = TranscriptCleanupCheckpointStore.url(for: recordingId)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("{}".utf8).write(to: url)
+            return url
+        }
+
+        let transcriptOnly = try createCompleteRecording(named: "Cleanup Checkpoint Transcript")
+        let transcriptCheckpoint = try writeCheckpoint(for: transcriptOnly)
+        let transcriptId = try XCTUnwrap(appCoordinator.getTranscript(for: transcriptOnly)?.id)
+        try await appCoordinator.deleteTranscript(id: transcriptId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: transcriptCheckpoint.path))
+
+        let imported = try createCompleteRecording(named: "Cleanup Checkpoint Imported")
+        let importedCheckpoint = try writeCheckpoint(for: imported)
+        try await appCoordinator.deleteImportedTranscriptPreservingSummary(recordingId: imported)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: importedCheckpoint.path))
+
+        let wholeRecording = try createCompleteRecording(named: "Cleanup Checkpoint Recording")
+        let recordingCheckpoint = try writeCheckpoint(for: wholeRecording)
+        try appCoordinator.deleteRecording(id: wholeRecording)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordingCheckpoint.path))
+    }
+
+    /// A legacy transcript row links its recording only through the
+    /// relationship, which the deletion clears before the save. Its checkpoint
+    /// must still go.
+    func testDeletingLegacyTranscriptWithoutRecordingIdDiscardsItsCheckpoint() async throws {
+        let recordingId = try createCompleteRecording(named: "Cleanup Checkpoint Legacy Transcript")
+        let transcript = try XCTUnwrap(appCoordinator.getTranscript(for: recordingId))
+        let transcriptId = try XCTUnwrap(transcript.id)
+        transcript.recordingId = nil
+        try appCoordinator.coreDataManager.saveContext()
+
+        let checkpoint = TranscriptCleanupCheckpointStore.url(for: recordingId)
+        try FileManager.default.createDirectory(
+            at: checkpoint.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("{}".utf8).write(to: checkpoint)
+
+        try await appCoordinator.deleteTranscript(id: transcriptId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpoint.path))
     }
 
     func testDeletingUnavailableImportedTranscriptClearsStaleLinksAndQueuesCloudCleanup() async throws {
@@ -543,10 +652,10 @@ final class ICloudBackupRegressionTests: XCTestCase {
         let recordingId = try createCompleteRecording(named: "Core Data Summary Source")
         let expectedSummaryId = try XCTUnwrap(appCoordinator.getSummary(for: recordingId)?.id)
 
-        let summaries = SummaryManager.shared.getAuthoritativeSummaryData()
+        let summaries = try SummaryManager.shared.getAuthoritativeSummaryData()
         XCTAssertEqual(summaries.map(\.id), [expectedSummaryId])
 
-        let statistics = SummaryManager.shared.getSummaryStatistics()
+        let statistics = try SummaryManager.shared.getSummaryStatistics()
         XCTAssertEqual(statistics.totalSummaries, 1)
     }
 
@@ -558,6 +667,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
             summary: "A cloud-only summary retained locally until its recording can be restored.",
             aiEngine: "Fixture",
             aiModel: "cloud-fixture",
+            promptTemplate: nil,
             originalLength: 80
         )
 
@@ -571,6 +681,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
             summary: "Updated cloud content must replace the prior orphaned summary without creating another row.",
             aiEngine: "Fixture",
             aiModel: "cloud-fixture-v2",
+            promptTemplate: nil,
             originalLength: 90,
             generatedAt: summary.generatedAt.addingTimeInterval(60)
         )
@@ -578,14 +689,14 @@ final class ICloudBackupRegressionTests: XCTestCase {
 
         XCTAssertEqual(firstID, summary.id)
         XCTAssertEqual(secondID, summary.id)
-        XCTAssertEqual(appCoordinator.getAllSummaries().count, 1)
-        XCTAssertEqual(appCoordinator.getAllSummaries().first?.id, summary.id)
-        XCTAssertEqual(appCoordinator.getAllSummaries().first?.summary, updatedSummary.summary)
-        let storedMethod = try XCTUnwrap(appCoordinator.getAllSummaries().first?.aiMethod)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().count, 1)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().first?.id, summary.id)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().first?.summary, updatedSummary.summary)
+        let storedMethod = try XCTUnwrap(try appCoordinator.getAllSummaries().first?.aiMethod)
         let decodedMethod = SummaryMetadataCodec.decode(storedMethod)
         XCTAssertEqual(decodedMethod.engine, "Fixture")
         XCTAssertEqual(decodedMethod.model, "cloud-fixture-v2")
-        XCTAssertEqual(appCoordinator.getAllSummaries().first?.recording?.recordingName, "Updated cloud-only summary")
+        XCTAssertEqual(try appCoordinator.getAllSummaries().first?.recording?.recordingName, "Updated cloud-only summary")
     }
 
     func testIncomingCloudIdentityReplacesExistingLocalSummaryIdentity() throws {
@@ -604,6 +715,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
             summary: "The restored cloud summary should become the authoritative local identity and content.",
             aiEngine: "Cloud",
             aiModel: "cloud-authoritative",
+            promptTemplate: nil,
             originalLength: 100
         )
 
@@ -616,7 +728,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
 
         XCTAssertEqual(restoredId, cloudSummaryId)
         XCTAssertNil(appCoordinator.coreDataManager.getSummary(id: existingSummaryId))
-        XCTAssertEqual(appCoordinator.getAllSummaries().count, 1)
+        XCTAssertEqual(try appCoordinator.getAllSummaries().count, 1)
         XCTAssertEqual(appCoordinator.getSummary(for: recordingId)?.id, cloudSummaryId)
         XCTAssertEqual(appCoordinator.getSummary(for: recordingId)?.summary, cloudSummary.summary)
     }
@@ -846,7 +958,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
             generatedAt: Date(timeIntervalSince1970: 1_600_000_000)
         )
 
-        let selection = iCloudStorageManager.backupSourceSelection(from: appCoordinator.coreDataManager)
+        let selection = try iCloudStorageManager.backupSourceSelection(from: appCoordinator.coreDataManager)
 
         XCTAssertEqual(selection.transcripts.compactMap(\.id), [currentTranscriptId])
         XCTAssertEqual(selection.summaries.compactMap(\.id), [currentSummaryId])
@@ -867,7 +979,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
         )
         let iCloudManager = SummaryManager.shared.getiCloudManager()
 
-        let pruned = iCloudManager.pruneSupersededLocalDuplicates(appCoordinator: appCoordinator)
+        let pruned = try iCloudManager.pruneSupersededLocalDuplicates(appCoordinator: appCoordinator)
 
         XCTAssertEqual(pruned.transcripts, 1)
         XCTAssertEqual(pruned.summaries, 1)
@@ -888,7 +1000,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
             createdAt: Date(timeIntervalSince1970: 4_000_000_000)
         )
 
-        let pruned = SummaryManager.shared.getiCloudManager()
+        let pruned = try SummaryManager.shared.getiCloudManager()
             .pruneSupersededLocalDuplicates(appCoordinator: appCoordinator)
 
         XCTAssertEqual(pruned.transcripts, 0)
@@ -927,15 +1039,16 @@ final class ICloudBackupRegressionTests: XCTestCase {
 
     private func createCompleteRecording(named name: String) throws -> UUID {
         let recordingId = try createRecordingOnly(named: name)
-        let transcriptId = try XCTUnwrap(appCoordinator.addTranscript(
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "Transcript for \(name)", startTime: 0, endTime: 2)]
         ))
-        _ = appCoordinator.addSummary(
+        _ = try appCoordinator.addSummary(
             for: recordingId,
             transcriptId: transcriptId,
             summary: "Summary for \(name) with enough content to satisfy validation rules and exercise backup selection.",
             aiModel: "fixture",
+            promptTemplate: nil,
             originalLength: 60
         )
         return recordingId
@@ -944,7 +1057,7 @@ final class ICloudBackupRegressionTests: XCTestCase {
     private func createRecordingOnly(named name: String) throws -> UUID {
         let audioURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        return appCoordinator.addRecording(
+        return try appCoordinator.addRecording(
             url: audioURL,
             name: name,
             date: Date(),
@@ -1494,9 +1607,9 @@ final class ICloudBackupRegressionTests: XCTestCase {
 
         await migrationManager.clearAllCoreData()
 
-        XCTAssertTrue(appCoordinator.coreDataManager.getAllRecordings().isEmpty)
-        XCTAssertTrue(appCoordinator.coreDataManager.getAllTranscripts().isEmpty)
-        XCTAssertTrue(appCoordinator.coreDataManager.getAllSummaries().isEmpty)
+        XCTAssertTrue(try appCoordinator.coreDataManager.getAllRecordings().isEmpty)
+        XCTAssertTrue(try appCoordinator.coreDataManager.getAllTranscripts().isEmpty)
+        XCTAssertTrue(try appCoordinator.coreDataManager.getAllSummaries().isEmpty)
 
         let mutations = try PendingCloudMutationStore.fetchAll(
             in: persistenceController.container.viewContext
@@ -1644,6 +1757,36 @@ final class ICloudBackupRegressionTests: XCTestCase {
         XCTAssertFalse(try PendingCloudMutationStore.removeIfUnchanged(snapshot, from: context))
         let retained = try XCTUnwrap(PendingCloudMutationStore.fetchAll(in: context).first)
         XCTAssertEqual(Set(retained.transcriptIds), Set([firstTranscript, newerTranscript]))
+    }
+
+    func testPendingMutationAcknowledgementRetainsEqualPayloadWithNewerLocalIntent() throws {
+        let controller = PersistenceController(inMemory: true)
+        defer { try? closePersistentStores(of: controller) }
+        let context = controller.container.viewContext
+        let targetId = UUID()
+        let requestedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let intent = PendingCloudMutation(
+            kind: .summaryRemoval,
+            targetId: targetId,
+            requestedAt: requestedAt
+        )
+
+        try PendingCloudMutationStore.enqueue(intent, in: context)
+        try context.save()
+        let inFlight = try XCTUnwrap(PendingCloudMutationStore.fetchAll(in: context).first)
+
+        // A second local delete can coalesce to the same stable target, timestamp,
+        // and payload. Its acknowledgement fence must still be different.
+        try PendingCloudMutationStore.enqueue(intent, in: context)
+        try context.save()
+        let newerIntent = try XCTUnwrap(PendingCloudMutationStore.fetchAll(in: context).first)
+
+        XCTAssertNotEqual(inFlight.acknowledgementID, newerIntent.acknowledgementID)
+        XCTAssertFalse(
+            try PendingCloudMutationStore.removeIfUnchanged(inFlight, from: context),
+            "An older completion must not consume an equal-looking newer local intent"
+        )
+        XCTAssertEqual(try PendingCloudMutationStore.fetchAll(in: context).count, 1)
     }
 
     // MARK: Arbitration through the real legs
@@ -1813,6 +1956,92 @@ final class ICloudBackupRegressionTests: XCTestCase {
         )
     }
 
+    /// Equal timestamps are the steady state and the restore leg applies the
+    /// cloud copy on a tie, so it used to re-assign every field and relationship
+    /// of every row on every sync. A managed-object setter does not compare, so
+    /// each of those rows was saved again even though nothing had changed.
+    func testARepeatedIdenticalRestoreSavesNoContentRows() async throws {
+        let harness = makeSyncEngineHarness()
+        let recordingId = UUID()
+        let transcriptId = UUID()
+        let summaryId = UUID()
+        let now = Date()
+
+        harness.transport.seed([
+            CloudKitTestRecords.record(
+                type: "CD_BackupRecording",
+                name: recordName("backup_recording_", recordingId),
+                fields: [
+                    "recordingName": "Steady",
+                    "recordingDate": now,
+                    "createdAt": now,
+                    "lastModified": now,
+                    "recordingURL": "steady.m4a",
+                    "duration": 42.0,
+                    "transcriptId": transcriptId.uuidString,
+                    "summaryId": summaryId.uuidString,
+                    "summaryStatus": ProcessingStatus.completed.rawValue,
+                    "syncLifecycle": "active",
+                    "syncSchemaVersion": 2
+                ]
+            ),
+            CloudKitTestRecords.record(
+                type: "CD_BackupTranscript",
+                name: recordName("backup_transcript_", transcriptId),
+                fields: [
+                    "recordingId": recordingId.uuidString,
+                    "createdAt": now,
+                    "lastModified": now,
+                    "engine": "fixture",
+                    "segments": "[]",
+                    "syncLifecycle": "active",
+                    "syncSchemaVersion": 2
+                ]
+            ),
+            CloudKitTestRecords.record(
+                type: "CD_BackupSummary",
+                name: recordName("backup_summary_", summaryId),
+                fields: [
+                    "recordingId": recordingId.uuidString,
+                    "transcriptId": transcriptId.uuidString,
+                    "summary": "Steady summary body long enough to look like real content.",
+                    "generatedAt": now,
+                    "lastModified": now,
+                    "aiMethod": "fixture",
+                    "syncLifecycle": "active",
+                    "syncSchemaVersion": 2
+                ]
+            )
+        ])
+
+        _ = try await harness.manager.restoreAllDataFromiCloud(
+            appCoordinator: appCoordinator,
+            includeAudioFiles: false,
+            restoreSettings: false
+        )
+        XCTAssertNotNil(try appCoordinator.coreDataManager.getRecording(id: recordingId))
+
+        let contentEntities: Set<String> = ["RecordingEntry", "TranscriptEntry", "SummaryEntry"]
+        let updatedNames = LockedNames()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextDidSave,
+            object: nil,
+            queue: nil
+        ) { notification in
+            let updated = notification.userInfo?[NSUpdatedObjectsKey] as? Set<NSManagedObject> ?? []
+            updatedNames.append(updated.compactMap(\.entity.name).filter(contentEntities.contains))
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        _ = try await harness.manager.restoreAllDataFromiCloud(
+            appCoordinator: appCoordinator,
+            includeAudioFiles: false,
+            restoreSettings: false
+        )
+
+        XCTAssertEqual(updatedNames.values, [], "An identical restore must not rewrite any content row")
+    }
+
     /// The compiled `.momd` that ships in the bundle, which holds every model
     /// version as its own `.mom`.
     ///
@@ -1867,6 +2096,219 @@ final class ICloudBackupRegressionTests: XCTestCase {
         return container
     }
 
+    // MARK: - Contentless cloud recordings
+
+    private func makeCloudRecordingRecord(
+        id: UUID,
+        recordingURL: String? = nil,
+        audioSignature: String? = nil,
+        audioFileName: String? = nil,
+        audioByteCount: Int64? = nil
+    ) -> CKRecord {
+        let record = CKRecord(
+            recordType: "CD_BackupRecording",
+            recordID: CKRecord.ID(recordName: "backup_recording_\(id.uuidString)")
+        )
+        if let recordingURL { record["recordingURL"] = recordingURL as CKRecordValue }
+        if let audioSignature { record["audioSignature"] = audioSignature as CKRecordValue }
+        if let audioFileName { record["audioFileName"] = audioFileName as CKRecordValue }
+        if let audioByteCount { record["audioByteCount"] = audioByteCount as CKRecordValue }
+        return record
+    }
+
+    /// The case that must never be swept up: a recording from another device,
+    /// restored with audio excluded. It names audio even though no asset came down,
+    /// and discovering it is its own tested requirement in
+    /// `ICloudSyncOrchestrationTests`.
+    func testAMetadataOnlyRecordingThatStillNamesAudioIsRestored() {
+        let recordingId = UUID()
+
+        XCTAssertFalse(
+            iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                makeCloudRecordingRecord(id: recordingId, recordingURL: "elsewhere.m4a"),
+                recordingId: recordingId,
+                transcriptRecordingIds: [],
+                summaryRecordingIds: []
+            ),
+            "Restoring with includeAudioFiles off produces exactly this shape"
+        )
+    }
+
+    /// The loop this closes: restore recreated a contentless cloud recording, the
+    /// next launch's `cleanupOrphanedRecordings` deleted it again without a
+    /// tombstone, and around it went — changing the local dataset every launch and
+    /// keeping the maintenance throttle permanently open.
+    func testARecordingWithNoAudioTranscriptOrSummaryIsNotRestored() {
+        let recordingId = UUID()
+
+        XCTAssertTrue(
+            iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                makeCloudRecordingRecord(id: recordingId),
+                recordingId: recordingId,
+                transcriptRecordingIds: [],
+                summaryRecordingIds: []
+            )
+        )
+    }
+
+    func testARecordingKeepingOnlyATranscriptOrSummaryStillRestores() {
+        let withTranscript = UUID()
+        let withSummary = UUID()
+
+        XCTAssertFalse(
+            iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                makeCloudRecordingRecord(id: withTranscript),
+                recordingId: withTranscript,
+                transcriptRecordingIds: [withTranscript],
+                summaryRecordingIds: []
+            ),
+            "A recording that lost only its audio is exactly what the orphan cleanup preserves"
+        )
+        XCTAssertFalse(
+            iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                makeCloudRecordingRecord(id: withSummary),
+                recordingId: withSummary,
+                transcriptRecordingIds: [],
+                summaryRecordingIds: [withSummary]
+            )
+        )
+    }
+
+    func testAnyAudioMetadataFieldIsEnoughToRestore() {
+        let bySignature = UUID()
+        let byFileName = UUID()
+        let byByteCount = UUID()
+
+        for (id, record) in [
+            (bySignature, makeCloudRecordingRecord(id: bySignature, audioSignature: "1024-1700000000")),
+            (byFileName, makeCloudRecordingRecord(id: byFileName, audioFileName: "memo.m4a")),
+            (byByteCount, makeCloudRecordingRecord(id: byByteCount, audioByteCount: 2048))
+        ] {
+            XCTAssertFalse(
+                iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                    record,
+                    recordingId: id,
+                    transcriptRecordingIds: [],
+                    summaryRecordingIds: []
+                ),
+                "Recording records are fetched without audioAsset, so metadata alone has to answer this"
+            )
+        }
+    }
+
+    func testEmptyAudioMetadataCountsAsNoAudio() {
+        let recordingId = UUID()
+
+        XCTAssertTrue(
+            iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                makeCloudRecordingRecord(
+                    id: recordingId,
+                    recordingURL: "",
+                    audioSignature: "",
+                    audioFileName: "",
+                    audioByteCount: 0
+                ),
+                recordingId: recordingId,
+                transcriptRecordingIds: [],
+                summaryRecordingIds: []
+            ),
+            "A cleared field is not audio; treating it as audio would keep the loop alive"
+        )
+    }
+
+    /// The decision is keyed on the records present in the run, not on the
+    /// recording's own id fields — an id pointing at a record that no longer exists
+    /// is precisely the shape that kept regenerating the orphan.
+    func testADanglingTranscriptIdDoesNotCountAsContent() {
+        let recordingId = UUID()
+        let record = makeCloudRecordingRecord(id: recordingId)
+        record["transcriptId"] = UUID().uuidString as CKRecordValue
+        record["summaryId"] = UUID().uuidString as CKRecordValue
+
+        XCTAssertTrue(
+            iCloudStorageManager.cloudRecordingHasNothingToRestore(
+                record,
+                recordingId: recordingId,
+                transcriptRecordingIds: [],
+                summaryRecordingIds: []
+            )
+        )
+    }
+
+    // MARK: - Batched id lookups
+
+    /// The `IN` predicate is chunked, so a set larger than one chunk has to come
+    /// back whole. An unbounded predicate becomes an unbounded SQL parameter list,
+    /// and past the store's host-parameter limit the fetch fails outright — which
+    /// on a library carrying many old deletion markers would fail reconciliation
+    /// before a single marker was applied, identically on every sync.
+    ///
+    /// Padded with absent ids rather than real rows: the point is the number of
+    /// values in the predicate, not the size of the table.
+    func testIdLookupSpanningSeveralChunksReturnsEveryMatch() throws {
+        var presentRecordingIds = Set<UUID>()
+        for index in 0..<5 {
+            presentRecordingIds.insert(try createCompleteRecording(named: "Chunked \(index)"))
+        }
+
+        var query = presentRecordingIds
+        for _ in 0..<1_200 {
+            query.insert(UUID())
+        }
+
+        let found = try appCoordinator.coreDataManager.existingRecordingIDs(in: query)
+
+        XCTAssertEqual(
+            found, presentRecordingIds,
+            "Every present id must survive the chunking, and no absent id may be invented"
+        )
+    }
+
+    func testAnEmptyIdLookupIssuesNoFetch() throws {
+        XCTAssertTrue(try appCoordinator.coreDataManager.existingRecordingIDs(in: []).isEmpty)
+        XCTAssertTrue(try appCoordinator.coreDataManager.existingTranscriptIDs(in: []).isEmpty)
+        XCTAssertTrue(try appCoordinator.coreDataManager.existingSummaryIDs(in: []).isEmpty)
+    }
+
+    // MARK: - Cloud-audio placeholders
+
+    /// The loop this closes, from the other side. With audio backup off — the
+    /// default — a cloud recording that names audio restores with no local URL. If
+    /// it also has no transcript or summary it looks exactly like an abandoned
+    /// orphan, so cleanup deleted it and the next restore recreated it, changing
+    /// the backup signature every launch and holding the sync throttle open.
+    func testARestoredCloudAudioPlaceholderSurvivesOrphanCleanup() throws {
+        let recordingId = try createRecordingOnly(named: "Audio lives in iCloud")
+        let recording = try XCTUnwrap(try appCoordinator.coreDataManager.fetchRecording(id: recordingId))
+        // The shape the restore leg leaves behind when it cannot fetch the asset.
+        recording.recordingURL = nil
+        recording.hasCloudAudio = true
+        try appCoordinator.coreDataManager.saveContext()
+
+        let cleaned = try appCoordinator.coreDataManager.cleanupOrphanedRecordings()
+
+        XCTAssertEqual(cleaned, 0)
+        XCTAssertNotNil(
+            try appCoordinator.coreDataManager.fetchRecording(id: recordingId),
+            "A placeholder the restore leg created deliberately is not an orphan"
+        )
+    }
+
+    /// The exemption has to stay narrow: a row with nothing at all and no cloud
+    /// audio behind it is still an orphan, and still goes.
+    func testARowWithNoCloudAudioIsStillCleanedUp() throws {
+        let recordingId = try createRecordingOnly(named: "Genuinely orphaned")
+        let recording = try XCTUnwrap(try appCoordinator.coreDataManager.fetchRecording(id: recordingId))
+        recording.recordingURL = nil
+        recording.hasCloudAudio = false
+        try appCoordinator.coreDataManager.saveContext()
+
+        let cleaned = try appCoordinator.coreDataManager.cleanupOrphanedRecordings()
+
+        XCTAssertEqual(cleaned, 1)
+        XCTAssertNil(try appCoordinator.coreDataManager.fetchRecording(id: recordingId))
+    }
+
     private func closePersistentStores(of controller: PersistenceController) throws {
         let coordinator = controller.container.persistentStoreCoordinator
         for store in coordinator.persistentStores {
@@ -1879,5 +2321,21 @@ final class ICloudBackupRegressionTests: XCTestCase {
         for store in coordinator.persistentStores {
             try coordinator.remove(store)
         }
+    }
+}
+
+/// Collects entity names from save notifications, which can arrive on any queue.
+private final class LockedNames: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: [String] = []
+
+    func append(_ more: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        names += more
+    }
+
+    var values: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return names
     }
 }

@@ -52,7 +52,7 @@ enum ProcessingOption: String, CaseIterable {
         case .onDeviceAI:
             return .green
         case .chooseLater:
-            return .blue
+            return .bisonActionForeground
         }
     }
 }
@@ -79,36 +79,23 @@ struct SimpleSettingsView: View {
 
     var body: some View {
         AdaptiveNavigationWrapper {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    headerSection
-                    processingOptionSection
-                    if selectedOption == .mistralAI {
-                        mistralAIInfoSection
-                    } else if selectedOption == .onDeviceAI {
-                        onDeviceAIInfoSection
-                    } else if selectedOption == .chooseLater {
-                        chooseLaterSection
-                    }
-                    saveSection
-
-                    if !isFirstLaunch && DeviceCapabilities.supportsActionButton {
-                        actionButtonSection
-                    }
-
-                    Spacer(minLength: 40)
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 18)
-                .padding(.bottom, 96)
-                .frame(maxWidth: 700)
-                .frame(maxWidth: .infinity)
-            }
+            setupContent
             .scrollIndicators(.hidden)
             .background(Color(.systemGroupedBackground))
-            .accessibilityLabel("Setup")
-            .accessibilityIdentifier(BisonNotesAccessibilityID.setupScroll)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: presentAdvancedSettings) {
+                        // Not a gear: the Setup tab beside it in the bar is one.
+                        Label("Additional Settings", systemImage: "slider.horizontal.3")
+                    }
+                    .accessibilityIdentifier(BisonNotesAccessibilityID.setupAdditionalSettingsButton)
+                }
+            }
+            #else
             .navigationBarHidden(true)
+            #endif
         }
         .onAppear {
             loadCurrentSettings()
@@ -228,7 +215,7 @@ struct SimpleSettingsView: View {
                 .frame(width: 48, height: 48)
                 .background(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill(Color.accentColor.gradient)
+                        .fill(Color.bisonPrimaryAction.gradient)
                 )
                 .accessibilityHidden(true)
 
@@ -245,6 +232,9 @@ struct SimpleSettingsView: View {
 
             Spacer(minLength: 8)
 
+            // On iOS this is a toolbar item, so iPhone Duo can move it into its
+            // vertical bar.
+            #if os(macOS)
             Button(action: presentAdvancedSettings) {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 17, weight: .semibold))
@@ -256,6 +246,7 @@ struct SimpleSettingsView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Additional Settings")
             .accessibilityIdentifier(BisonNotesAccessibilityID.setupAdditionalSettingsButton)
+            #endif
         }
     }
 
@@ -329,7 +320,7 @@ struct SimpleSettingsView: View {
                 InlineNotice(
                     title: "Device Compatibility",
                     systemImage: "info.circle.fill",
-                    tint: .blue
+                    tint: .bisonActionForeground
                 ) {
                     Text("On-Device AI requires 4GB+ RAM. Your device has \(String(format: "%.1f", DeviceCapabilities.totalRAMInGB))GB RAM.")
                         .font(.caption2)
@@ -348,7 +339,7 @@ struct SimpleSettingsView: View {
                 tint: .green
             )
 
-            DetailGroup(title: "Setup Process", tint: .blue) {
+            DetailGroup(title: "Setup Process", tint: .bisonActionForeground) {
                 VStack(alignment: .leading, spacing: 8) {
                     FeatureBullet(text: "Step 1: Download transcription model (150-520MB)")
                     FeatureBullet(text: "Step 2: Download AI summary model (2-3GB)")
@@ -384,7 +375,7 @@ struct SimpleSettingsView: View {
                 }
             }
 
-            DetailGroup(title: "Setup Process", tint: .blue) {
+            DetailGroup(title: "Setup Process", tint: .bisonActionForeground) {
                 VStack(alignment: .leading, spacing: 8) {
                     FeatureBullet(text: "Step 1: Create free Mistral account (~1 min)")
                     FeatureBullet(text: "Step 2: Generate an API key (~30 sec)")
@@ -400,10 +391,10 @@ struct SimpleSettingsView: View {
                 title: "Advanced & Other Options",
                 subtitle: "Configure providers manually from app settings. Existing provider configuration is preserved.",
                 systemImage: "slider.horizontal.3",
-                tint: .blue
+                tint: .bisonActionForeground
             )
 
-            DetailGroup(title: "Available Options", tint: .blue) {
+            DetailGroup(title: "Available Options", tint: .bisonActionForeground) {
                 VStack(alignment: .leading, spacing: 8) {
                     FeatureBullet(text: "Compatible APIs - Use LiteLLM, vLLM, or similar proxies")
                     FeatureBullet(text: "Google AI Studio - Advanced Gemini AI processing")
@@ -480,6 +471,92 @@ struct SimpleSettingsView: View {
             }
 
         }
+    }
+
+    // MARK: - Layout
+
+    /// On iOS 27.1 Setup splits around iPhone Duo's fold: the processing-method
+    /// picker and its Save button in the primary — the top half in the laptop
+    /// pose, one side in the book pose — and the option's description and the
+    /// Action Button guide in the secondary. Without room for both, the single
+    /// column in its original order. Earlier systems and macOS keep the single
+    /// column.
+    @ViewBuilder
+    private var setupContent: some View {
+        #if os(iOS)
+        if #available(iOS 27.1, *) {
+            SideBySideArrangement { layout in
+                if layout == .single {
+                    setupColumn(isMain: true) { stackedSetupSections }
+                } else {
+                    setupColumn(isMain: true) {
+                        headerSection
+                        processingOptionSection
+                        saveSection
+                    }
+                }
+            } secondary: {
+                setupColumn(isMain: false) { setupDetailSections }
+            }
+        } else {
+            setupColumn(isMain: true) { stackedSetupSections }
+        }
+        #else
+        setupColumn(isMain: true) { stackedSetupSections }
+        #endif
+    }
+
+    @ViewBuilder
+    private var stackedSetupSections: some View {
+        headerSection
+        processingOptionSection
+        selectedOptionInfoSection
+        saveSection
+        if showsActionButtonSection {
+            actionButtonSection
+        }
+    }
+
+    @ViewBuilder
+    private var setupDetailSections: some View {
+        selectedOptionInfoSection
+        if showsActionButtonSection {
+            actionButtonSection
+        }
+    }
+
+    @ViewBuilder
+    private var selectedOptionInfoSection: some View {
+        if selectedOption == .mistralAI {
+            mistralAIInfoSection
+        } else if selectedOption == .onDeviceAI {
+            onDeviceAIInfoSection
+        } else if selectedOption == .chooseLater {
+            chooseLaterSection
+        }
+    }
+
+    private var showsActionButtonSection: Bool {
+        !isFirstLaunch && DeviceCapabilities.supportsActionButton
+    }
+
+    /// One scrolling column. The main one — the whole screen, or the picker
+    /// side of a split — carries the Setup label and identifier, so they are
+    /// found exactly once.
+    private func setupColumn<Content: View>(isMain: Bool, @ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                content()
+                Spacer(minLength: 40)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 96)
+            .frame(maxWidth: 700)
+            .frame(maxWidth: .infinity)
+        }
+        .accessibilityLabel(isMain ? "Setup" : "Setup details")
+        .accessibilityIdentifier(isMain ? BisonNotesAccessibilityID.setupScroll : "bisonnotes.setup.details")
     }
 
     private var actionButtonSection: some View {
@@ -813,7 +890,7 @@ struct FeatureBullet: View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.caption)
-                .foregroundColor(.blue)
+                .foregroundColor(.bisonActionForeground)
                 .padding(.top, 2)
                 .accessibilityHidden(true)
 

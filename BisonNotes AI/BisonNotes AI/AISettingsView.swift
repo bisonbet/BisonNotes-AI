@@ -281,7 +281,7 @@ struct AISettingsView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Done") {
+                        SheetDoneButton {
                             dismiss()
                         }
                     }
@@ -311,6 +311,7 @@ struct AISettingsView: View {
             let currentEngine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ??
                 AIEngineType.mlxSwift.rawValue
             viewModel.regenerationManager.setEngine(currentEngine)
+            viewModel.regenerationManager.refreshAvailability()
             self.refreshEngineStatuses()
         }
         .alert("Error", isPresented: $errorHandler.showingErrorAlert) {
@@ -360,7 +361,7 @@ struct AISettingsView: View {
 
 #if os(macOS)
     private var macSettingsContent: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             List(selection: $selectedMacEngineRawValue) {
                 Section("Summary") {
                     Label("Summary & Management", systemImage: "slider.horizontal.3")
@@ -374,8 +375,10 @@ struct AISettingsView: View {
                     }
                 }
             }
-            .listStyle(.sidebar)
-            .frame(minWidth: 210, idealWidth: 240, maxWidth: 280)
+            .nativeMacSettingsSidebarStyle()
+            .frame(width: 240)
+
+            Divider()
 
             macEngineDetail
                 .frame(minWidth: 480)
@@ -506,6 +509,7 @@ struct AISettingsView: View {
                     refreshEngineStatuses()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.bisonPrimaryAction)
                 .accessibilityIdentifier("bisonnotes.ai-settings.use-engine")
                 .accessibilityHint("Makes \(engine.displayName) the engine used for summaries.")
             }
@@ -671,7 +675,7 @@ struct AISettingsView: View {
     }
 
     private var modernEngineLibrarySection: some View {
-        AISettingsCard(title: "Engine Library", systemImage: "square.grid.2x2", tint: .blue) {
+        AISettingsCard(title: "Engine Library", systemImage: "square.grid.2x2", tint: .bisonActionForeground) {
             VStack(alignment: .leading, spacing: 12) {
                 modernEngineGroupHeader("On-Device", systemImage: "iphone")
                 ForEach(engines(in: .onDevice), id: \.self) { engine in
@@ -771,6 +775,8 @@ struct AISettingsView: View {
                 )
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                CustomSummaryPromptNotice()
             }
         }
     }

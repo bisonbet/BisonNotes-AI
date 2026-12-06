@@ -9,6 +9,7 @@
 //
 
 import CloudKit
+import CoreData
 import XCTest
 @testable import BisonNotes_AI
 
@@ -32,6 +33,8 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         "iCloudQuarantinedBackupRecordNamesV2",
         "iCloudQuarantinedLegacySummaryRecordNamesV2",
         "iCloudLegacySummaryRecordsAbsentAtV2",
+        "iCloudIssuedDeletionMarkerNames",
+        "iCloudIssuedDeletionMarkerIdentitiesV2",
         "lastSyncDate"
     ]
 
@@ -69,7 +72,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         // there via the shared manager, and clearing the default on-disk store
         // instead left those rows behind for `bindPendingMutationContext` to copy
         // into the next test's store, where the flush leg then wrote them out.
-        manager.bindPendingMutationContext(to: appCoordinator.coreDataManager.managedObjectContext)
+        try manager.bindPendingMutationContext(to: appCoordinator.coreDataManager.managedObjectContext)
         manager.clearPendingCloudMutationsForTesting()
     }
 
@@ -103,7 +106,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
     private func createCompleteRecording(named name: String) throws -> UUID {
         let audioURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        let recordingId = appCoordinator.addRecording(
+        let recordingId = try appCoordinator.addRecording(
             url: audioURL,
             name: name,
             date: Date(),
@@ -111,15 +114,16 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             duration: 30,
             quality: .whisperOptimized
         )
-        let transcriptId = try XCTUnwrap(appCoordinator.addTranscript(
+        let transcriptId = try XCTUnwrap(try appCoordinator.addTranscript(
             for: recordingId,
             segments: [TranscriptSegment(speaker: "Speaker 1", text: "Transcript for \(name)", startTime: 0, endTime: 2)]
         ))
-        _ = appCoordinator.addSummary(
+        _ = try appCoordinator.addSummary(
             for: recordingId,
             transcriptId: transcriptId,
             summary: "Summary for \(name) with enough content to satisfy validation rules and exercise backup selection.",
             aiModel: "fixture",
+            promptTemplate: nil,
             originalLength: 60
         )
         return recordingId
@@ -127,6 +131,21 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
 
     private func runReconcile(reason: CloudSyncReason = .appLaunch) async throws -> CloudReconcileResult {
         try await manager.reconcileAllDataWithiCloud(appCoordinator: appCoordinator, reason: reason)
+    }
+
+    /// Rebinds a fresh manager to the same disposable store. The fixture stands
+    /// in for relaunch without touching the developer's library or a real account.
+    private func makeRelaunchedManager() throws -> iCloudStorageManager {
+        let relaunched = iCloudStorageManager(
+            transport: transport,
+            clock: clock,
+            sleeper: RecordingCloudSyncSleeper(clock: clock),
+            preferences: preferences,
+            metricsSink: metrics
+        )
+        relaunched.networkStatus = .available
+        try relaunched.bindPendingMutationContext(to: appCoordinator.coreDataManager.managedObjectContext)
+        return relaunched
     }
 
     private var contentModifyIndexes: [Int] {
@@ -195,6 +214,217 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         ])
     }
 
+    func testTranscriptDeletedDuringRestoreIsNotRecreated() async throws {
+        try await assertDeletionDuringRestore(imported: false, preserveSummary: true)
+    }
+
+    func testImportedTranscriptDeletedDuringRestoreKeepsOnlyItsSummary() async throws {
+        try await assertDeletionDuringRestore(imported: true, preserveSummary: true)
+    }
+
+    func testImportedRecordingDeletedDuringRestoreIsNotRecreated() async throws {
+        try await assertDeletionDuringRestore(imported: true, preserveSummary: false)
+    }
+
+    func testRecordingDeletedDuringRestoreIsNotRecreated() async throws {
+        try await assertDeletionDuringRestore(imported: false, preserveSummary: false)
+    }
+
+    private func deleteDuringSync(
+        recordingId: UUID,
+        transcriptId: UUID,
+        imported: Bool,
+        preserveSummary: Bool
+    ) throws {
+        if !preserveSummary {
+            try appCoordinator.coreDataManager.deleteRecording(id: recordingId)
+        } else if imported {
+            try appCoordinator.coreDataManager.deleteImportedTranscriptPreservingSummary(
+                recordingId: recordingId, transcriptId: transcriptId
+            )
+        } else {
+            try appCoordinator.coreDataManager.deleteTranscript(id: transcriptId)
+        }
+    }
+
+    private func assertDeletedTranscriptContent(
+        recordingId: UUID,
+        transcriptId: UUID,
+        imported: Bool,
+        preserveSummary: Bool
+    ) throws {
+        XCTAssertNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+        if preserveSummary {
+            XCTAssertNotNil(appCoordinator.getSummary(for: recordingId))
+            let remaining = try XCTUnwrap(appCoordinator.getRecording(id: recordingId))
+            XCTAssertNil(remaining.transcriptId)
+            if imported { XCTAssertNil(remaining.recordingURL) }
+        } else {
+            XCTAssertNil(appCoordinator.getRecording(id: recordingId))
+        }
+    }
+
+    private func assertDeletionDuringRestore(imported: Bool, preserveSummary: Bool) async throws {
+        let recordingId = try createCompleteRecording(named: "Delete during restore")
+        let recording = try XCTUnwrap(appCoordinator.getRecording(id: recordingId))
+        let transcriptId = try XCTUnwrap(recording.transcriptId)
+        if imported {
+            recording.audioQuality = "imported"
+            try appCoordinator.coreDataManager.saveContext()
+        }
+        if imported, !preserveSummary, let summaryId = recording.summaryId {
+            try appCoordinator.coreDataManager.deleteSummary(id: summaryId, enqueueCloudDeletion: false)
+        }
+        seedTrustedManifest()
+        _ = try await runReconcile()
+
+        // The confirming manifest read used to suspend after restore had already
+        // filtered its snapshot against the old deletion targets.
+        var didDelete = false
+        var manifestReads = 0
+        transport.beforeFetch = { [self] transport in
+            guard !didDelete,
+                  case .fetch(let names, _) = transport.ledger.last,
+                  names.contains("content_index") else { return }
+            manifestReads += 1
+            guard manifestReads == 2 else { return }
+            didDelete = true
+            do {
+                try deleteDuringSync(
+                    recordingId: recordingId, transcriptId: transcriptId,
+                    imported: imported, preserveSummary: preserveSummary
+                )
+            } catch {
+                XCTFail("Local deletion failed: \(error)")
+            }
+        }
+        _ = try await manager.restoreAllDataFromiCloud(
+            appCoordinator: appCoordinator,
+            includeAudioFiles: false,
+            restoreSettings: true
+        )
+        transport.beforeFetch = nil
+        XCTAssertTrue(didDelete, "The test must delete during the confirming manifest read")
+        try assertDeletedTranscriptContent(
+            recordingId: recordingId, transcriptId: transcriptId,
+            imported: imported, preserveSummary: preserveSummary
+        )
+
+        // A later pass flushes the durable intent; it must stay deleted after the
+        // cloud cleanup and a fresh restore, not just disappear for one frame.
+        _ = try await runReconcile()
+        XCTAssertNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+        XCTAssertNil(transport.record(named: "backup_transcript_\(transcriptId.uuidString)"))
+        try assertDeletedTranscriptContent(
+            recordingId: recordingId, transcriptId: transcriptId,
+            imported: imported, preserveSummary: preserveSummary
+        )
+    }
+
+    func testSummaryDeletedDuringRestoreIsNotRecreated() async throws {
+        let recordingId = try createCompleteRecording(named: "Delete summary during restore")
+        let recording = try XCTUnwrap(appCoordinator.getRecording(id: recordingId))
+        let summaryId = try XCTUnwrap(recording.summaryId)
+        let transcriptId = try XCTUnwrap(recording.transcriptId)
+        seedTrustedManifest()
+        _ = try await runReconcile()
+        var manifestReads = 0
+        transport.beforeFetch = { [self] transport in
+            guard case .fetch(let names, _) = transport.ledger.last,
+                  names.contains("content_index") else { return }
+            manifestReads += 1
+            guard manifestReads == 2 else { return }
+            do {
+                try appCoordinator.coreDataManager.deleteSummary(id: summaryId)
+            } catch {
+                XCTFail("Local deletion failed: \(error)")
+            }
+        }
+        _ = try await manager.restoreAllDataFromiCloud(
+            appCoordinator: appCoordinator, includeAudioFiles: false, restoreSettings: true
+        )
+        transport.beforeFetch = nil
+        XCTAssertGreaterThanOrEqual(manifestReads, 2)
+        XCTAssertNil(appCoordinator.coreDataManager.getSummary(id: summaryId))
+        XCTAssertNil(appCoordinator.getRecording(id: recordingId)?.summaryId)
+        XCTAssertNotNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+        _ = try await runReconcile()
+        XCTAssertNil(appCoordinator.coreDataManager.getSummary(id: summaryId))
+        XCTAssertNotNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+    }
+
+    func testDeletionDuringUploadStopsTheStaleRunAndRetriesWithItsOutbox() async throws {
+        let recordingId = try createCompleteRecording(named: "Delete during upload")
+        let recording = try XCTUnwrap(appCoordinator.getRecording(id: recordingId))
+        let transcriptId = try XCTUnwrap(recording.transcriptId)
+        recording.audioQuality = "imported"
+        try appCoordinator.coreDataManager.saveContext()
+        seedTrustedManifest()
+        var didDelete = false
+        transport.beforeModify = { [self] transport in
+            guard !didDelete,
+                  case .modify(let saving, _) = transport.ledger.last,
+                  saving.contains("backup_transcript_\(transcriptId.uuidString)") else { return }
+            didDelete = true
+            do {
+                try appCoordinator.coreDataManager.deleteImportedTranscriptPreservingSummary(
+                    recordingId: recordingId, transcriptId: transcriptId
+                )
+            } catch {
+                XCTFail("Local deletion failed: \(error)")
+            }
+        }
+        let interrupted = try await runReconcile()
+        transport.beforeModify = nil
+        XCTAssertTrue(didDelete)
+        XCTAssertNotNil(interrupted.wasDeferredUntil)
+        XCTAssertNotNil(manager.deferredSyncRetryTarget)
+        XCTAssertNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+        XCTAssertNil(appCoordinator.getRecording(id: recordingId)?.recordingURL)
+        XCTAssertNotNil(appCoordinator.getSummary(for: recordingId))
+
+        _ = try await runReconcile()
+        XCTAssertNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+        XCTAssertNil(transport.record(named: "backup_transcript_\(transcriptId.uuidString)"))
+        XCTAssertNotNil(appCoordinator.getSummary(for: recordingId))
+        XCTAssertNil(manager.deferredSyncRetryTarget)
+    }
+
+    func testImportedAudioRemovedWhileStagingIsNeverUploaded() async throws {
+        let recordingId = try createCompleteRecording(named: "Delete during audio staging")
+        let recording = try XCTUnwrap(appCoordinator.getRecording(id: recordingId))
+        let transcriptId = try XCTUnwrap(recording.transcriptId)
+        recording.audioQuality = "imported"
+        let audioURL = tempDirectory.appendingPathComponent(try XCTUnwrap(recording.recordingURL))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+        recording.recordingURL = audioURL.path
+        try appCoordinator.coreDataManager.saveContext()
+        seedTrustedManifest()
+        let staging = DeletionDuringAssetStaging { [self] in
+            do {
+                try appCoordinator.coreDataManager.deleteImportedTranscriptPreservingSummary(
+                    recordingId: recordingId, transcriptId: transcriptId
+                )
+            } catch {
+                XCTFail("Local deletion failed: \(error)")
+            }
+        }
+        manager.setAssetStagingFactoryForTesting { _ in staging }
+        try await withAudioBackupEnabled {
+            let interrupted = try await runReconcile()
+            XCTAssertTrue(staging.didStage)
+            XCTAssertNotNil(interrupted.wasDeferredUntil)
+            XCTAssertNil(transport.record(named: "backup_recording_\(recordingId.uuidString)"))
+            XCTAssertNil(appCoordinator.coreDataManager.getTranscript(id: transcriptId))
+            XCTAssertNil(appCoordinator.getRecording(id: recordingId)?.recordingURL)
+            XCTAssertNotNil(appCoordinator.getSummary(for: recordingId))
+            _ = try await runReconcile()
+            XCTAssertNil(transport.record(named: "backup_recording_\(recordingId.uuidString)")?["audioAsset"])
+            XCTAssertNil(appCoordinator.getRecording(id: recordingId)?.recordingURL)
+            XCTAssertNotNil(appCoordinator.getSummary(for: recordingId))
+        }
+    }
+
     func testReconcileRunsThePhaseBarrierInOrder() async throws {
         try createCompleteRecording(named: "Phase order")
         seedTrustedManifest()
@@ -207,6 +437,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             [
                 .flushOutboundTombstones,
                 .applyInboundTombstones,
+                .readLocalState,
                 .fetchCloudSnapshot,
                 .resolveWinners,
                 .writeContent,
@@ -355,7 +586,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         _ = try await runReconcile()
 
         XCTAssertTrue(
-            appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == cloudOnlyId },
+            try appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == cloudOnlyId },
             "The run must discover this before trusting the manifest it just wrote"
         )
     }
@@ -400,11 +631,10 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         try createCompleteRecording(named: "Quiet activation")
         _ = try await runReconcile()
 
-        XCTAssertFalse(
-            manager.shouldStartRoutineSnapshot(force: false),
-            "A quiet device that just synced has nothing to check"
-        )
-        XCTAssertTrue(manager.shouldStartRoutineSnapshot(force: true), "A cold launch still forces one pass")
+        let shouldStart1 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertFalse(shouldStart1, "A quiet device that just synced has nothing to check")
+        let shouldStart2 = try await manager.shouldStartRoutineSnapshot(force: true)
+        XCTAssertTrue(shouldStart2, "A cold launch still forces one pass")
     }
 
     func testAStaleCheckEarnsARunAgain() async throws {
@@ -413,13 +643,15 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
 
         manager.lastSuccessfulRoutineSyncDate = Date().addingTimeInterval(-1_800)
 
-        XCTAssertTrue(manager.shouldStartRoutineSnapshot(force: false))
+        let shouldStart3 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertTrue(shouldStart3)
     }
 
     func testAQueuedDeletionBypassesTheMaintenanceThrottle() async throws {
         let recordingId = try createCompleteRecording(named: "Deleted")
         _ = try await runReconcile()
-        XCTAssertFalse(manager.shouldStartRoutineSnapshot(force: false))
+        let shouldStart4 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertFalse(shouldStart4)
 
         manager.enqueueRecordingDeletionForiCloud(
             recordingId: recordingId,
@@ -428,10 +660,8 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             requestedAt: Date()
         )
 
-        XCTAssertTrue(
-            manager.shouldStartRoutineSnapshot(force: false),
-            "A deletion the user made must never wait out a maintenance window"
-        )
+        let shouldStart5 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertTrue(shouldStart5, "A deletion the user made must never wait out a maintenance window")
         XCTAssertEqual(manager.pendingCloudDeletionCount, 1)
     }
 
@@ -587,7 +817,8 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         transport.clearLedger()
 
         XCTAssertTrue(manager.cloudExecutor.isDeferred)
-        XCTAssertFalse(manager.shouldStartRoutineSnapshot(force: false))
+        let shouldStart6 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertFalse(shouldStart6)
 
         let result = try await runReconcile(reason: .appBecameActive)
         XCTAssertNotNil(result.wasDeferredUntil, "A deferred sync must say so rather than look like a clean empty run")
@@ -653,7 +884,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
     func testARecordingDeletedMidRunIsNotTreatedAsLive() throws {
         let recordingId = try createCompleteRecording(named: "Deleted while staging")
         let recording = try XCTUnwrap(
-            appCoordinator.coreDataManager.getAllRecordings().first { $0.id == recordingId }
+            try appCoordinator.coreDataManager.getAllRecordings().first { $0.id == recordingId }
         )
 
         XCTAssertTrue(
@@ -738,13 +969,12 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             UserDefaults.standard.string(forKey: "iCloudBackupStateSignatureV1"),
             "Records that never left the device must still look like pending work on the next activation"
         )
-        XCTAssertFalse(manager.shouldStartRoutineSnapshot(force: false), "…but not until the backoff window has passed")
+        let shouldStart7 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertFalse(shouldStart7, "…but not until the backoff window has passed")
 
         clock.advance(901)
-        XCTAssertTrue(
-            manager.shouldStartRoutineSnapshot(force: false),
-            "Once CloudKit is willing to talk again the outstanding upload must be retried"
-        )
+        let shouldStart8 = try await manager.shouldStartRoutineSnapshot(force: false)
+        XCTAssertTrue(shouldStart8, "Once CloudKit is willing to talk again the outstanding upload must be retried")
     }
 
     /// A conflict this device correctly loses still has to reach Core Data on the
@@ -802,7 +1032,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
     private func createRecordingOnlyForConflict(named name: String) throws -> UUID {
         let audioURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
         try TestHelpers.createMockAudioFile(at: audioURL)
-        return appCoordinator.addRecording(
+        return try appCoordinator.addRecording(
             url: audioURL,
             name: name,
             date: Date(),
@@ -1170,10 +1400,10 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
     func testRelationshipCleanupRefetchesFullSummaryRecordsBeforeSaving() async throws {
         let recordingId = try createCompleteRecording(named: "Full summary refetch")
         let transcriptId = try XCTUnwrap(
-            appCoordinator.coreDataManager.getAllTranscripts().first { $0.recordingId == recordingId }?.id
+            try appCoordinator.coreDataManager.getAllTranscripts().first { $0.recordingId == recordingId }?.id
         )
         let summaryId = try XCTUnwrap(
-            appCoordinator.coreDataManager.getAllSummaries().first { $0.recordingId == recordingId }?.id
+            try appCoordinator.coreDataManager.getAllSummaries().first { $0.recordingId == recordingId }?.id
         )
         seedTrustedManifest()
         _ = try await runReconcile()
@@ -1275,20 +1505,30 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
 
     /// An explicit deletion id must remain actionable even when the trusted manifest
     /// is stale because the content save and manifest write were separate operations.
-    func testAReplayedTombstoneKeepsExplicitDeleteIntentWhenManifestNoLongerNamesRecord() async throws {
+    ///
+    /// That holds for each device's *first* application of a marker. Only a device
+    /// that still holds an item can write it to the cloud, and that device's own
+    /// first pass issues the delete explicitly. Re-issuing it on every replay
+    /// re-sent every tombstone's deletes on every sync for the whole retention
+    /// window, so a replay is filtered against the manifest like any other.
+    func testATombstoneIssuesItsExplicitDeleteOnTheFirstPassOnly() async throws {
         try createCompleteRecording(named: "Replay cost")
         let deletedRecordingId = UUID()
         seedRetiredRecordingMarker(for: deletedRecordingId)
         seedTrustedManifest()
 
         _ = try await runReconcile()
+        XCTAssertTrue(
+            deletedRecordNames().contains("backup_recording_\(deletedRecordingId.uuidString)"),
+            "An explicit tombstone id must not be suppressed by a stale manifest on its first pass"
+        )
 
         transport.clearLedger()
         _ = try await runReconcile()
 
-        XCTAssertTrue(
+        XCTAssertFalse(
             deletedRecordNames().contains("backup_recording_\(deletedRecordingId.uuidString)"),
-            "An explicit tombstone id must not be suppressed by a stale manifest"
+            "A replay the manifest proves is already gone must not be re-sent"
         )
     }
 
@@ -1692,7 +1932,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         }
 
         XCTAssertFalse(
-            appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == goodId },
+            try appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == goodId },
             "Half a dataset must not be committed as a finished restore"
         )
     }
@@ -1903,7 +2143,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         )
 
         XCTAssertTrue(
-            appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == cloudOnlyId },
+            try appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == cloudOnlyId },
             "An established device must keep discovering cloud-only records, not just a fresh install"
         )
     }
@@ -1945,17 +2185,13 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
     func testAnEditMadeOutsideTheAutoBackupPathStillEarnsASync() async throws {
         let recordingId = try createCompleteRecording(named: "Original name")
         _ = try await runReconcile()
-        XCTAssertFalse(
-            manager.shouldStartRoutineSnapshot(force: false, appCoordinator: appCoordinator),
-            "nothing has changed yet"
-        )
+        let shouldStart9 = try await manager.shouldStartRoutineSnapshot(force: false, appCoordinator: appCoordinator)
+        XCTAssertFalse(shouldStart9, "nothing has changed yet")
 
         try appCoordinator.coreDataManager.updateRecordingName(for: recordingId, newName: "Renamed")
 
-        XCTAssertTrue(
-            manager.shouldStartRoutineSnapshot(force: false, appCoordinator: appCoordinator),
-            "A rename must not wait out the maintenance window just because it took a different code path"
-        )
+        let shouldStart10 = try await manager.shouldStartRoutineSnapshot(force: false, appCoordinator: appCoordinator)
+        XCTAssertTrue(shouldStart10, "A rename must not wait out the maintenance window just because it took a different code path")
     }
 
     func testAnAudioFailureDoesNotStopTheMetadataUpload() async throws {
@@ -1963,7 +2199,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         try createCompleteRecording(named: "Fine")
 
         // CloudKit refuses the audio for every recording in the batch.
-        let recordingNames = appCoordinator.coreDataManager.getAllRecordings().compactMap { recording in
+        let recordingNames = try appCoordinator.coreDataManager.getAllRecordings().compactMap { recording in
             recording.id.map { "backup_recording_\($0.uuidString)" }
         }
         for name in recordingNames {
@@ -1989,7 +2225,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
     func testAnAudioFallbackLeavesTheBackupSignaturePending() async throws {
         try createCompleteRecording(named: "Audio refused")
         seedTrustedManifest()
-        let recordingNames = appCoordinator.coreDataManager.getAllRecordings().compactMap { recording in
+        let recordingNames = try appCoordinator.coreDataManager.getAllRecordings().compactMap { recording in
             recording.id.map { "backup_recording_\($0.uuidString)" }
         }
         for name in recordingNames {
@@ -2004,10 +2240,8 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             UserDefaults.standard.string(forKey: "iCloudBackupStateSignatureV1"),
             "Recording the signature here would let every later run skip the audio that never uploaded"
         )
-        XCTAssertTrue(
-            manager.shouldStartRoutineSnapshot(force: false, appCoordinator: appCoordinator),
-            "…and the next activation has to pick the retry up"
-        )
+        let shouldStart11 = try await manager.shouldStartRoutineSnapshot(force: false, appCoordinator: appCoordinator)
+        XCTAssertTrue(shouldStart11, "…and the next activation has to pick the retry up")
     }
 
     // MARK: - Failure handling
@@ -2261,6 +2495,105 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         return names
     }
 
+    /// A marker replays on every sync until its retention window closes. Tagging
+    /// each replay's ids as an explicit request exempted them from the manifest
+    /// filter, so every tombstone re-sent its deletes on every sync for thirty
+    /// days — a steady `deleted=50 deleteOrigin[explicit=50]` with nothing saved.
+    func testAReplayedMarkerIsIssuedExplicitlyOnlyOnThisDevicesFirstPass() async throws {
+        try createCompleteRecording(named: "Live")
+        seedTrustedManifest()
+        _ = try await runReconcile()
+
+        let deletedAt = clock.now.addingTimeInterval(-60)
+        let markerNames = seedDeletionMarkers(count: 3, deletedAt: deletedAt)
+        _ = try await runReconcile(reason: .appBecameActive)
+        let firstPass = try XCTUnwrap(metrics.lastReport)
+        XCTAssertEqual(
+            firstPass.deletesFromExplicitRequest, 3,
+            "A marker's first application still issues its ids, in case the manifest is stale"
+        )
+        XCTAssertEqual(
+            iCloudStorageManager.loadIssuedDeletionMarkerIdentities(),
+            Set(markerNames.map { iCloudStorageManager.deletionMarkerIdentity(recordName: $0, deletedAt: deletedAt) })
+        )
+
+        _ = try await runReconcile(reason: .appBecameActive)
+        let replay = try XCTUnwrap(metrics.lastReport)
+        XCTAssertEqual(replay.deletesFromExplicitRequest, 0, "A replay is no longer an explicit request")
+        XCTAssertEqual(
+            replay.deletesSuppressedAsAlreadyGone, 3,
+            "The manifest proves the replayed targets are gone, so nothing is re-sent"
+        )
+    }
+
+    func testIssuedMarkerIdentitiesForgetRetiredAndVanishedMarkers() throws {
+        let issued = iCloudStorageManager.issuedDeletionMarkerIdentitiesAfterCommit(
+            applicableMarkerIdentities: ["a@1", "b@1", "c@1"],
+            retiredMarkerIdentities: ["b@1"]
+        )
+        // "b" retired this run; anything withdrawn or retired elsewhere is simply
+        // not among the applicable markers any more.
+        XCTAssertEqual(issued, ["a@1", "c@1"])
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "IssuedMarkerIdentitiesTest"))
+        defer { defaults.removePersistentDomain(forName: "IssuedMarkerIdentitiesTest") }
+        iCloudStorageManager.saveIssuedDeletionMarkerIdentities(issued, defaults: defaults)
+        XCTAssertEqual(iCloudStorageManager.loadIssuedDeletionMarkerIdentities(defaults: defaults), issued)
+        iCloudStorageManager.saveIssuedDeletionMarkerIdentities([], defaults: defaults)
+        XCTAssertTrue(iCloudStorageManager.loadIssuedDeletionMarkerIdentities(defaults: defaults).isEmpty)
+    }
+
+    func testAMarkerIdentityIncludesItsDeletionTime() {
+        let earlier = Date(timeIntervalSince1970: 1_000)
+        let later = Date(timeIntervalSince1970: 2_000)
+        XCTAssertNotEqual(
+            iCloudStorageManager.deletionMarkerIdentity(recordName: "backup_deletion_x", deletedAt: earlier),
+            iCloudStorageManager.deletionMarkerIdentity(recordName: "backup_deletion_x", deletedAt: later),
+            "A later delete of the same item reuses the marker name, and must not look issued"
+        )
+    }
+
+    /// Marker names come from the target id, so deleting an item again — after a
+    /// revive, say — reuses the name. If the earlier marker left the cloud while
+    /// this device was away, it must not still count as issued: that later
+    /// delete is exactly the first pass a stale manifest needs to be explicit.
+    func testADeleteThatReusesAMarkerNameIsExplicitAgain() async throws {
+        try createCompleteRecording(named: "Live")
+        seedTrustedManifest()
+        _ = try await runReconcile()
+
+        let targetId = UUID()
+        let markerID = CKRecord.ID(recordName: "backup_deletion_\(targetId.uuidString)")
+        seedRetiredRecordingMarker(for: targetId, deletedAt: clock.now.addingTimeInterval(-120))
+        _ = try await runReconcile(reason: .appBecameActive)
+        XCTAssertEqual(try XCTUnwrap(metrics.lastReport).deletesFromExplicitRequest, 1)
+
+        // The marker is retired or withdrawn on another device.
+        transport.storage.removeValue(forKey: markerID)
+        _ = try await runReconcile(reason: .appBecameActive)
+        XCTAssertTrue(
+            iCloudStorageManager.loadIssuedDeletionMarkerIdentities().isEmpty,
+            "A run that finds no markers must forget the ones it had issued"
+        )
+
+        // The same item is deleted again: same marker name, later time.
+        seedRetiredRecordingMarker(for: targetId, deletedAt: clock.now.addingTimeInterval(-30))
+        transport.clearLedger()
+        _ = try await runReconcile(reason: .appBecameActive)
+        XCTAssertEqual(
+            try XCTUnwrap(metrics.lastReport).deletesFromExplicitRequest, 1,
+            "A reused marker name is a new delete, and its first pass is explicit"
+        )
+        XCTAssertTrue(deletedRecordNames().contains("backup_recording_\(targetId.uuidString)"))
+
+        // Replaced in place, without a run in between, the later time alone is
+        // enough to tell the new marker from the old one.
+        seedRetiredRecordingMarker(for: targetId, deletedAt: clock.now.addingTimeInterval(-10))
+        transport.clearLedger()
+        _ = try await runReconcile(reason: .appBecameActive)
+        XCTAssertEqual(try XCTUnwrap(metrics.lastReport).deletesFromExplicitRequest, 1)
+    }
+
     func testTombstonesDoNotMakeARunReadTheDatasetAgainForEachOne() async throws {
         for index in 0..<3 {
             try createCompleteRecording(named: "Live \(index)")
@@ -2434,9 +2767,10 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             cloudRecording(survivorRecordName, "Still there", file: "kept.m4a")
         ])
 
-        // The manifest read brings both records down first; the asset refetch asks
-        // for them a second time. Another device deletes one of them in between, so
-        // only the confirming read knows it is gone.
+        // The manifest read brings both records down first, without their audio;
+        // the asset refetch is the only read of them with every field. Another
+        // device deletes one of them in between, so only that confirming read
+        // knows it is gone.
         var fullReadCount = 0
         transport.beforeFetch = { transport in
             guard case .fetch(let names, let desiredKeys) = transport.ledger.last,
@@ -2445,7 +2779,6 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
                 return
             }
             fullReadCount += 1
-            guard fullReadCount == 2 else { return }
             transport.storage.removeValue(forKey: CKRecord.ID(recordName: recordingRecordName))
         }
 
@@ -2463,7 +2796,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
             appCoordinator.coreDataManager.getRecording(id: survivorId),
             "…while everything that read did not object to is restored as normal"
         )
-        XCTAssertEqual(fullReadCount, 2, "The refetch this covers has to have happened")
+        XCTAssertEqual(fullReadCount, 1, "The refetch this covers has to have happened, and only once")
     }
 
     /// A failed restore copy is a transient local-cache/filesystem condition, not
@@ -2544,6 +2877,199 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         let restoredURL = try XCTUnwrap(appCoordinator.coreDataManager.getAbsoluteURL(for: restoredRecording))
         XCTAssertTrue(FileManager.default.fileExists(atPath: restoredURL.path))
         XCTAssertEqual(try Data(contentsOf: restoredURL), Data("cloud audio that becomes available to the next pass".utf8))
+    }
+
+    func testARestoredSummaryTakesTheTimestampTheLegsCompare() {
+        let generatedAt = Date(timeIntervalSince1970: 1_770_000_000)
+        let lastModified = generatedAt.addingTimeInterval(60)
+        XCTAssertEqual(
+            iCloudStorageManager.restoredSummaryTimestamp(
+                cloudContentTimestamp: lastModified, cloudGeneratedAt: generatedAt
+            ),
+            lastModified
+        )
+        XCTAssertEqual(
+            iCloudStorageManager.restoredSummaryTimestamp(cloudContentTimestamp: nil, cloudGeneratedAt: generatedAt),
+            generatedAt
+        )
+    }
+
+    /// A cloud summary whose `lastModified` is later than its `generatedAt` used
+    /// to stay "newer in iCloud" forever: the restore wrote `generatedAt` back, the
+    /// row was still older than the value the backup leg compares, and nothing
+    /// ever made the two agree.
+    func testASummaryWithSplitCloudTimestampsSettlesAfterOnePass() async throws {
+        _ = try createCompleteRecording(named: "Split timestamps")
+        _ = try await runReconcile()
+
+        let summary = try XCTUnwrap(try appCoordinator.coreDataManager.getAllSummaries().first)
+        let summaryId = try XCTUnwrap(summary.id)
+        let recordID = CKRecord.ID(recordName: "backup_summary_\(summaryId.uuidString)")
+        let cloudRecord = try XCTUnwrap(transport.storage[recordID])
+        let generatedAt = try XCTUnwrap(cloudRecord["generatedAt"] as? Date)
+        let laterLastModified = generatedAt.addingTimeInterval(60)
+        cloudRecord["lastModified"] = laterLastModified
+        transport.storage[recordID] = cloudRecord
+
+        _ = try await runReconcile(reason: .appBecameActive)
+        XCTAssertEqual(
+            try XCTUnwrap(appCoordinator.coreDataManager.getAllSummaries().first).generatedAt,
+            laterLastModified,
+            "The row must take the timestamp the backup leg compares against"
+        )
+
+        _ = try await runReconcile(reason: .appBecameActive)
+        let settled = try XCTUnwrap(transport.storage[recordID])
+        XCTAssertEqual(settled["generatedAt"] as? Date, laterLastModified, "The cloud record's two timestamps agree again")
+        XCTAssertEqual(settled["lastModified"] as? Date, laterLastModified)
+        XCTAssertEqual(
+            try XCTUnwrap(appCoordinator.coreDataManager.getAllSummaries().first).generatedAt,
+            laterLastModified
+        )
+    }
+
+    func testCloudAudioIsDownloadedOnlyWhenItIsNotAlreadyHere() {
+        // No local file: bring it down.
+        XCTAssertTrue(iCloudStorageManager.cloudAudioNeedsDownload(localAudioByteCount: nil, cloudAudioByteCount: 900))
+        XCTAssertTrue(iCloudStorageManager.cloudAudioNeedsDownload(localAudioByteCount: nil, cloudAudioByteCount: nil))
+        // The same audio is already on this device.
+        XCTAssertFalse(iCloudStorageManager.cloudAudioNeedsDownload(localAudioByteCount: 900, cloudAudioByteCount: 900))
+        // A different file is.
+        XCTAssertTrue(iCloudStorageManager.cloudAudioNeedsDownload(localAudioByteCount: 900, cloudAudioByteCount: 1_200))
+        // An older backup states no size, so it cannot show a difference.
+        XCTAssertFalse(iCloudStorageManager.cloudAudioNeedsDownload(localAudioByteCount: 900, cloudAudioByteCount: nil))
+        XCTAssertFalse(iCloudStorageManager.cloudAudioNeedsDownload(localAudioByteCount: 900, cloudAudioByteCount: 0))
+    }
+
+    /// A routine pass must leave audio this device already holds alone. It used
+    /// to fetch every backed-up asset and copy each over the identical local
+    /// file, renaming it to the recording's id, on every sync.
+    func testARoutineReconcileLeavesAudioAlreadyOnThisDeviceAlone() async throws {
+        let sameAudio = Data("audio this device already holds".utf8)
+        let outcome = try await reconcileRecordingWithLocalAudio(local: sameAudio, cloud: sameAudio)
+
+        XCTAssertEqual(outcome.result.restoreResult.audioFilesRestored, 0)
+        XCTAssertEqual(outcome.result.restoreResult.audioFilesFailedToRestore, 0)
+        XCTAssertEqual(outcome.recordingURL, outcome.localFileName, "The recording must keep pointing at its own file")
+        XCTAssertEqual(try Data(contentsOf: outcome.localURL), sameAudio)
+        // The backup leg may read the record in full once, before saving a
+        // metadata change. The restore leg must not read it again for its audio.
+        XCTAssertLessThanOrEqual(
+            outcome.fullFetchCount, 1,
+            "Audio already on this device must not be downloaded again by the restore"
+        )
+    }
+
+    /// The counterpart: audio that differs from the cloud's, where the cloud
+    /// copy is the newer one, is still brought down.
+    func testARoutineReconcileStillRestoresAudioThatDiffersFromTheCloud() async throws {
+        let cloudAudio = Data("the cloud copy of this recording's audio".utf8)
+        let outcome = try await reconcileRecordingWithLocalAudio(
+            local: Data("stale".utf8), cloud: cloudAudio, cloudIsNewer: true
+        )
+
+        XCTAssertEqual(outcome.result.restoreResult.audioFilesRestored, 1)
+        let restored = try XCTUnwrap(appCoordinator.getRecording(id: outcome.recordingId))
+        let restoredURL = try XCTUnwrap(appCoordinator.coreDataManager.getAbsoluteURL(for: restored))
+        defer { try? FileManager.default.removeItem(at: restoredURL) }
+        XCTAssertEqual(try Data(contentsOf: restoredURL), cloudAudio)
+    }
+
+    private struct LocalAudioReconcileOutcome {
+        let result: CloudReconcileResult
+        let recordingId: UUID
+        let localFileName: String
+        let localURL: URL
+        let recordingURL: String?
+        let fullFetchCount: Int
+    }
+
+    /// One recording whose audio file is in Documents, with a cloud record that
+    /// carries audio and an equal content timestamp, run through a reconcile
+    /// with audio backup on.
+    private func reconcileRecordingWithLocalAudio(
+        local: Data,
+        cloud: Data,
+        cloudIsNewer: Bool = false
+    ) async throws -> LocalAudioReconcileOutcome {
+        let recordingId = UUID()
+        let now = Date()
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let localFileName = "sync-audio-test-\(UUID().uuidString).m4a"
+        let localURL = documents.appendingPathComponent(localFileName)
+        try local.write(to: localURL)
+        addTeardownBlock { try? FileManager.default.removeItem(at: localURL) }
+        // What the backup leg computes for this file, so an unchanged file is not
+        // uploaded again: its size and whole-second modification time.
+        let attributes = try FileManager.default.attributesOfItem(atPath: localURL.path)
+        let modified = try XCTUnwrap(attributes[.modificationDate] as? Date)
+        let localSignature = "\(local.count)-\(Int64(modified.timeIntervalSince1970))"
+
+        let context = appCoordinator.coreDataManager.managedObjectContext
+        let recording = RecordingEntry(context: context)
+        recording.id = recordingId
+        recording.recordingName = "Local audio"
+        recording.recordingDate = now
+        recording.createdAt = now
+        recording.lastModified = now
+        recording.recordingURL = localFileName
+        recording.duration = 12
+        recording.fileSize = Int64(local.count)
+        recording.audioQuality = AudioQuality.whisperOptimized.rawValue
+        recording.transcriptionStatus = ProcessingStatus.notStarted.rawValue
+        recording.summaryStatus = ProcessingStatus.notStarted.rawValue
+        try context.save()
+
+        let cloudAudioURL = tempDirectory.appendingPathComponent("cloud-\(UUID().uuidString).m4a")
+        try cloud.write(to: cloudAudioURL)
+        let recordName = "backup_recording_\(recordingId.uuidString)"
+        transport.seed([
+            CloudKitTestRecords.record(
+                type: "CD_BackupRecording",
+                name: recordName,
+                fields: [
+                    "recordingName": "Local audio",
+                    "recordingDate": now,
+                    "createdAt": now,
+                    "lastModified": cloudIsNewer ? now.addingTimeInterval(60) : now,
+                    "recordingURL": localFileName,
+                    "duration": 12.0,
+                    "fileSize": cloud.count,
+                    "audioQuality": AudioQuality.whisperOptimized.rawValue,
+                    "audioAsset": CKAsset(fileURL: cloudAudioURL),
+                    "audioFileName": localFileName,
+                    "audioByteCount": Int64(cloud.count),
+                    "audioSignature": cloudIsNewer ? "another-device-signature" : localSignature,
+                    "syncLifecycle": "active",
+                    "syncSchemaVersion": 2
+                ]
+            )
+        ])
+        seedTrustedManifest()
+
+        let previousAudioSetting = UserDefaults.standard.object(forKey: "iCloudBackupIncludeAudioFiles")
+        UserDefaults.standard.set(true, forKey: "iCloudBackupIncludeAudioFiles")
+        defer {
+            if let previousAudioSetting {
+                UserDefaults.standard.set(previousAudioSetting, forKey: "iCloudBackupIncludeAudioFiles")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "iCloudBackupIncludeAudioFiles")
+            }
+        }
+
+        let result = try await runReconcile(reason: .appBecameActive)
+        return LocalAudioReconcileOutcome(
+            result: result,
+            recordingId: recordingId,
+            localFileName: localFileName,
+            localURL: localURL,
+            recordingURL: appCoordinator.getRecording(id: recordingId)?.recordingURL,
+            fullFetchCount: transport.ledger.filter { operation in
+                // A fetch with no key list brings every field down, assets included.
+                guard case .fetch(let names, let desiredKeys) = operation, desiredKeys == nil else { return false }
+                return names.contains(recordName)
+            }.count
+        )
     }
 
     /// A marker is the only record other devices have of a delete they did not
@@ -2651,6 +3177,247 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
         )
     }
 
+    // MARK: - Slice E durable outbox acknowledgement
+
+    func testDirectDeletionUsesQueuedTimestampAndMergedChildren() async throws {
+        seedTrustedManifest()
+        let id = UUID()
+        let first = UUID()
+        let second = UUID()
+        let originalTime = clock.now.addingTimeInterval(-3600)
+        manager.enqueueRecordingDeletionForiCloud(
+            recordingId: id, transcriptIds: [first], summaryIds: [], requestedAt: originalTime
+        )
+        manager.enqueueRecordingDeletionForiCloud(
+            recordingId: id, transcriptIds: [second], summaryIds: [], requestedAt: clock.now
+        )
+        transport.seed([first, second].map { transcriptID in
+            CloudKitTestRecords.record(
+                type: "CD_BackupTranscript",
+                name: "backup_transcript_\(transcriptID.uuidString)",
+                fields: [
+                    "recordingId": id.uuidString,
+                    "lastModified": originalTime.addingTimeInterval(-60)
+                ]
+            )
+        })
+        try await manager.markRecordingDeletedIniCloud(
+            recordingId: id, transcriptIds: [second], summaryIds: [], deletedAt: clock.now
+        )
+        let marker = try XCTUnwrap(transport.storage[CKRecord.ID(recordName: "backup_deletion_\(id.uuidString)")])
+        XCTAssertEqual(marker["deletedAt"] as? Date, originalTime)
+        for transcriptID in [first, second] {
+            XCTAssertNil(transport.storage[CKRecord.ID(recordName: "backup_transcript_\(transcriptID.uuidString)")])
+        }
+        XCTAssertEqual(manager.pendingCloudDeletionCountForTesting, 0)
+    }
+
+    func testBindingCopyFailureStopsFlushBeforeCloudWrites() async throws {
+        let destination = PersistenceController(inMemory: true)
+        let coordinator = AppDataCoordinator(persistenceController: destination)
+        manager.enqueueSummaryRemovalFromiCloud(summaryId: UUID(), requestedAt: clock.now)
+        manager.setPendingMutationSaveFailureForTesting(CloudKitTestError.ckError(.internalError))
+        defer { manager.setPendingMutationSaveFailureForTesting(nil) }
+        do {
+            _ = try await manager.flushPendingiCloudMutations(appCoordinator: coordinator)
+            XCTFail("A failed outbox transfer must stop the flush")
+        } catch { }
+        XCTAssertEqual(transport.modifyOperationCount, 0)
+        XCTAssertEqual(manager.pendingSummaryRemovalCountForTesting, 1)
+        XCTAssertTrue(
+            try PendingCloudMutationStore.fetchAll(
+                in: coordinator.coreDataManager.managedObjectContext
+            ).isEmpty
+        )
+    }
+
+    func testQueryPaginationCollectsEveryPageAndPropagatesLaterFailure() async throws {
+        var cursors: [Int] = []
+        let records = try await CloudQueryPagination.collect(firstPage: (Array(0..<1000), Optional(1))) { cursor in
+            cursors.append(cursor)
+            return (cursor == 1 ? Array(1000..<2000) : [2000], cursor == 1 ? 2 : nil)
+        }
+        XCTAssertEqual(records, Array(0...2000))
+        XCTAssertEqual(cursors, [1, 2])
+        do {
+            _ = try await CloudQueryPagination.collect(firstPage: ([0], Optional(1))) { cursor in
+                if cursor == 2 { throw CloudKitTestError.ckError(.permissionFailure) }
+                return ([1], Optional(2))
+            }
+            XCTFail("A later page failure must not return a partial inventory")
+        } catch { }
+    }
+
+    func testOutboxReadFailureDoesNotAuthorizeCloudDeletion() async throws {
+        let context = appCoordinator.coreDataManager.managedObjectContext
+        let invalid = NSEntityDescription.insertNewObject(
+            forEntityName: PendingCloudMutationStore.entityName,
+            into: context
+        )
+        invalid.setValue(UUID(), forKey: "targetId")
+        invalid.setValue(Date(), forKey: "requestedAt")
+        invalid.setValue(1, forKey: "version")
+        invalid.setValue(Data(), forKey: "payload")
+        try context.save()
+
+        do {
+            _ = try await manager.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+            XCTFail("An unreadable outbox must not be treated as an empty deletion queue")
+        } catch {
+            // Expected. No CloudKit mutation is authorized by an unreadable queue.
+        }
+        XCTAssertEqual(
+            transport.modifyOperationCount,
+            0,
+            "A failed outbox read must stop before the first marker or content write"
+        )
+    }
+
+    func testDurableLocalIntentSurvivesCloudFailureAndRelaunch() async throws {
+        seedTrustedManifest()
+        let summaryId = UUID()
+        manager.enqueueSummaryRemovalFromiCloud(
+            summaryId: summaryId,
+            requestedAt: clock.now
+        )
+        transport.modifyFailures = [CloudKitTestError.ckError(.permissionFailure)]
+
+        do {
+            _ = try await manager.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+            XCTFail("A failed CloudKit write must not acknowledge local deletion intent")
+        } catch {
+            // The local outbox commit succeeded before CloudKit was attempted.
+        }
+        XCTAssertEqual(manager.pendingSummaryRemovalCountForTesting, 1)
+
+        let relaunched = try makeRelaunchedManager()
+        _ = try await relaunched.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+
+        XCTAssertEqual(
+            relaunched.pendingSummaryRemovalCountForTesting,
+            0,
+            "A retry after relaunch must consume only the mutation that actually completed"
+        )
+    }
+
+    func testCloudSuccessWithLocalAcknowledgementFailureRetainsOutboxAcrossRelaunch() async throws {
+        seedTrustedManifest()
+        let summaryId = UUID()
+        manager.enqueueSummaryRemovalFromiCloud(
+            summaryId: summaryId,
+            requestedAt: clock.now
+        )
+        manager.setPendingMutationSaveFailureForTesting(
+            PersistenceStoreFailure(domain: "SliceETest", code: 1)
+        )
+
+        do {
+            _ = try await manager.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+            XCTFail("Cloud success followed by a local acknowledgement failure must surface")
+        } catch {
+            // Expected: CloudKit accepted the deletion, but the durable row stayed.
+        }
+        manager.setPendingMutationSaveFailureForTesting(nil)
+
+        XCTAssertEqual(manager.pendingSummaryRemovalCountForTesting, 1)
+        XCTAssertTrue(
+            transport.savedRecordNames.contains { $0.hasPrefix("backup_deletion_summary_") },
+            "Cloud success must be observable independently of local acknowledgement"
+        )
+
+        let relaunched = try makeRelaunchedManager()
+        _ = try await relaunched.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+        XCTAssertEqual(relaunched.pendingSummaryRemovalCountForTesting, 0)
+    }
+
+    func testStaleCompletionCannotAcknowledgeAnEqualNewerIntent() async throws {
+        seedTrustedManifest()
+        let summaryId = UUID()
+        let requestedAt = clock.now
+        manager.enqueueSummaryRemovalFromiCloud(
+            summaryId: summaryId,
+            requestedAt: requestedAt
+        )
+
+        let gate = AsyncGate()
+        transport.modifyGate = gate
+        let inFlight = Task { @MainActor in
+            try await self.manager.flushPendingiCloudMutations(appCoordinator: self.appCoordinator)
+        }
+        let reachedCloudKit = await waitUntil("the first outbox mutation to reach CloudKit") {
+            self.transport.modifyOperationCount == 1
+        }
+        XCTAssertTrue(reachedCloudKit)
+
+        // Same stable target, timestamp, and payload; the outbox fence still marks
+        // this as newer local intent while the first completion is suspended.
+        manager.enqueueSummaryRemovalFromiCloud(
+            summaryId: summaryId,
+            requestedAt: requestedAt
+        )
+        gate.open()
+        _ = try await inFlight.value
+
+        XCTAssertEqual(
+            manager.pendingSummaryRemovalCountForTesting,
+            1,
+            "The suspended completion must not erase the enqueue made while it was in flight"
+        )
+
+        let relaunched = try makeRelaunchedManager()
+        _ = try await relaunched.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+        XCTAssertEqual(relaunched.pendingSummaryRemovalCountForTesting, 0)
+    }
+
+    func testPartialSummaryBatchAcknowledgesOnlyTheCloudSuccess() async throws {
+        let firstSummaryId = UUID()
+        let secondSummaryId = UUID()
+        let firstRecordName = "backup_summary_\(firstSummaryId.uuidString)"
+        let secondRecordName = "backup_summary_\(secondSummaryId.uuidString)"
+        transport.seed([
+            CloudKitTestRecords.record(
+                type: "CD_BackupContentIndex",
+                name: "content_index",
+                fields: [
+                    "recordingRecordNames": [] as NSArray,
+                    "transcriptRecordNames": [] as NSArray,
+                    "summaryRecordNames": [firstRecordName, secondRecordName] as NSArray,
+                    "manifestSchemaVersion": 2
+                ]
+            ),
+            CloudKitTestRecords.record(type: "CD_BackupSummary", name: firstRecordName),
+            CloudKitTestRecords.record(type: "CD_BackupSummary", name: secondRecordName)
+        ])
+        let firstRequestedAt = clock.now
+        manager.enqueueSummaryRemovalFromiCloud(
+            summaryId: firstSummaryId,
+            requestedAt: firstRequestedAt
+        )
+        clock.advance(1)
+        manager.enqueueSummaryRemovalFromiCloud(
+            summaryId: secondSummaryId,
+            requestedAt: clock.now
+        )
+        transport.perRecordDeleteFailures[CKRecord.ID(recordName: secondRecordName)] = [
+            CloudKitTestError.ckError(.permissionFailure)
+        ]
+
+        do {
+            _ = try await manager.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+            XCTFail("A partially failed batch must surface its failed mutation")
+        } catch {
+            // First summary deletion completed; the second was refused.
+        }
+
+        XCTAssertNil(transport.record(named: firstRecordName))
+        XCTAssertNotNil(transport.record(named: secondRecordName))
+        XCTAssertEqual(manager.pendingSummaryRemovalCountForTesting, 1)
+
+        _ = try await manager.flushPendingiCloudMutations(appCoordinator: appCoordinator)
+        XCTAssertNil(transport.record(named: secondRecordName))
+        XCTAssertEqual(manager.pendingSummaryRemovalCountForTesting, 0)
+    }
+
     // MARK: - Bootstrap
 
     func testAMissingManifestFallsBackToAScanOnceAndThenUsesKnownIds() async throws {
@@ -2683,7 +3450,7 @@ final class ICloudSyncOrchestrationTests: XCTestCase {
 
         XCTAssertGreaterThan(transport.queryOperationCount, 0, "Without a manifest a scan is the only way to find anything")
         XCTAssertTrue(
-            appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == recordingId },
+            try appCoordinator.coreDataManager.getAllRecordings().contains { $0.id == recordingId },
             "The bootstrap scan must actually restore what it finds"
         )
     }
@@ -2694,4 +3461,24 @@ private final class FailingReconcileRestoreCopyFileManager: FileManager, @unchec
         try Data("partial restore".utf8).write(to: destination)
         throw POSIXError(.ENOSPC)
     }
+}
+
+/// Returns the already-owned fixture file after letting a user deletion commit
+/// at the same suspension boundary as the real asynchronous staging copy.
+@MainActor
+private final class DeletionDuringAssetStaging: CloudAssetStaging {
+    private let deletion: @MainActor () -> Void
+    private(set) var didStage = false
+
+    init(deletion: @escaping @MainActor () -> Void) {
+        self.deletion = deletion
+    }
+
+    func stage(_ sourceURL: URL) async -> URL? {
+        didStage = true
+        deletion()
+        return sourceURL
+    }
+
+    func cleanUp() {}
 }

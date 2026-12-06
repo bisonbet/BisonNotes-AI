@@ -77,7 +77,7 @@ class TranscriptManager: ObservableObject {
 
         // Get absolute URL using local logic to avoid main actor issues
         guard let url = getAbsoluteURL(from: recordingURLString) else {
-            AppLog.shared.transcription("Could not resolve URL for recording: \(recordingEntry.recordingName ?? "unknown")", level: .error)
+            AppLog.shared.transcription("Could not resolve URL for recording=\(recordingId)", level: .error)
             return nil
         }
 
@@ -98,7 +98,7 @@ class TranscriptManager: ObservableObject {
         // Convert engine string to enum
         let engine = transcriptEntry.engine.flatMap { TranscriptionEngine(rawValue: $0) }
 
-        return TranscriptData(
+        var transcriptData = TranscriptData(
             id: transcriptEntry.id ?? UUID(),
             recordingId: recordingId,
             recordingURL: url,
@@ -112,6 +112,8 @@ class TranscriptManager: ObservableObject {
             createdAt: transcriptEntry.createdAt,
             lastModified: transcriptEntry.lastModified
         )
+        transcriptData.selectedRepresentation = TranscriptRepresentation(storedValue: transcriptEntry.selectedRepresentation)
+        return transcriptData
     }
 
     // MARK: - Helper Methods
