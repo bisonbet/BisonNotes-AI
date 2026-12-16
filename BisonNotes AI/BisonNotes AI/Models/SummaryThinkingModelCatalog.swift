@@ -21,8 +21,15 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     /// eaten by thinking and the answer comes back truncated mid-JSON.
     static let reasoningTokenHeadroom = 4_096
 
-    /// Ceiling for any budget derived here, including truncation retry growth.
+    /// Default ceiling for completion budgets and truncation retries.
     static let maximumCompletionTokenBudget = 32_768
+
+    /// Standard synchronous Hydrogen requests share this limit between thinking and the answer.
+    static let hydrogenCompletionTokenBudget = 65_536
+
+    static func googleAIStudioCompletionTokenCeiling(for modelName: String) -> Int {
+        modelName == GoogleAIStudioModels.defaultID ? hydrogenCompletionTokenBudget : maximumCompletionTokenBudget
+    }
 
     /// Name markers that identify a reasoning model for budgeting purposes only.
     /// This list is deliberately broader than the transport profiles below: an
@@ -66,6 +73,9 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         baseURL: String? = nil,
         level: SummaryThinkingLevel = .current
     ) -> Int {
+        if engine == .googleAIStudio, modelName == GoogleAIStudioModels.defaultID {
+            return hydrogenCompletionTokenBudget
+        }
         guard configured > 0 else { return configured }
         guard emitsReasoningTokens(modelName: modelName, engine: engine, baseURL: baseURL) else {
             return configured
@@ -252,8 +262,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
             return UserDefaults.standard.string(forKey: "ollamaModelName")
                 ?? AppSettingsKeys.Defaults.ollamaModelName
         case .googleAIStudio:
-            return UserDefaults.standard.string(forKey: "googleAIStudioModel")
-                ?? "gemini-3.7-flash"
+            return GoogleAIStudioModels.currentID()
         case .mlxSwift:
             return UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.modelId)
                 ?? MLXSwiftSettingsKeys.defaultModelId
@@ -325,7 +334,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         modelName: String,
         normalizedModel model: String
     ) -> SummaryThinkingProfile {
-        if model.contains("gemini-3") || model.contains("gemini3") {
+        if model == GoogleAIStudioModels.defaultID || model.contains("gemini-3") || model.contains("gemini3") {
             return SummaryThinkingProfile(
                 modelName: modelName,
                 support: .controllable(.geminiThinkingLevel)

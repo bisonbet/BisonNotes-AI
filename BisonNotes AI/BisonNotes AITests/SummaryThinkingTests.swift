@@ -77,6 +77,89 @@ final class SummaryThinkingTests: XCTestCase {
         XCTAssertTrue(options.isEmpty)
     }
 
+    func testGoogleAIStudioModelMigrationPreservesOtherSelections() throws {
+        let suiteName = "GoogleAIStudioModelMigrationTests.\(UUID().uuidString)"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { settings.removePersistentDomain(forName: suiteName) }
+
+        let key = GoogleAIStudioModels.storageKey
+        GoogleAIStudioModels.migrateSavedSelection(in: settings)
+        XCTAssertNil(settings.string(forKey: key))
+        XCTAssertEqual(GoogleAIStudioModels.currentID(in: settings), "gemini-4-hydrogen")
+
+        let selections = [
+            "gemini-3.7-flash": "gemini-4-hydrogen",
+            "gemini-3-flash-preview": "gemini-4-hydrogen",
+            "gemini-3.1-flash-lite-preview": "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen": "gemini-4-hydrogen",
+            "gemini-custom": "gemini-custom"
+        ]
+        for (saved, expected) in selections {
+            settings.set(saved, forKey: key)
+            // A restored legacy value also works before startup migration runs.
+            XCTAssertEqual(GoogleAIStudioModels.currentID(in: settings), expected)
+            GoogleAIStudioModels.migrateSavedSelection(in: settings)
+            GoogleAIStudioModels.migrateSavedSelection(in: settings)
+            XCTAssertEqual(settings.string(forKey: key), expected)
+        }
+        XCTAssertFalse(GoogleAIStudioModels.supportsTemperature("gemini-4-hydrogen"))
+        XCTAssertFalse(GoogleAIStudioModels.supportsTemperature("gemini-3.7-flash"))
+        XCTAssertTrue(GoogleAIStudioModels.supportsTemperature("gemini-3.5-flash-lite"))
+    }
+
+    func testGoogleAIStudioOutputLimitInPlainAndStructuredRequests() async throws {
+        let service = GoogleAIStudioService()
+        for (model, configuredTokens, expectedBudget) in [
+            ("gemini-4-hydrogen", 4_096, 65_536),
+            ("gemini-4-hydrogen", 8_192, 65_536),
+            ("gemini-3.5-flash-lite", 4_096, 8_192),
+            ("gemini-custom", 4_096, 4_096)
+        ] {
+            let configuration = GoogleAIStudioService.Configuration(
+                selectedModel: model, temperature: nil, maxTokens: configuredTokens, enabled: true, apiKey: ""
+            )
+            for structured in [true, false] {
+                let body = try await service.createRequestBody(
+                    prompt: "Synthetic transcript",
+                    configuration: configuration,
+                    useStructuredOutput: structured
+                )
+                let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let generation = try XCTUnwrap(payload["generationConfig"] as? [String: Any])
+                XCTAssertEqual(generation["maxOutputTokens"] as? Int, expectedBudget, model)
+                XCTAssertEqual(generation["responseMimeType"] as? String, structured ? "application/json" : "text/plain")
+                XCTAssertNil(generation["thinkingConfig"], "Default thinking remains provider-controlled")
+            }
+        }
+    }
+
+    func testGoogleAIStudioTruncationDoesNotRetryAtHydrogenCeiling() async {
+        let service = GoogleAIStudioService()
+        let truncated = Data(
+            #"{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"MAX_TOKENS"}]}"#.utf8
+        )
+        let complete = Data(
+            #"{"candidates":[{"content":{"parts":[{"text":"Done"}]},"finishReason":"STOP"}]}"#.utf8
+        )
+        let hydrogenRetry = await service.retryOutputTokenBudget(
+            after: 65_536, response: truncated, modelName: "gemini-4-hydrogen"
+        )
+        let flashLiteRetry = await service.retryOutputTokenBudget(
+            after: 8_192, response: truncated, modelName: "gemini-3.5-flash-lite"
+        )
+        let flashLiteAtCeiling = await service.retryOutputTokenBudget(
+            after: 32_768, response: truncated, modelName: "gemini-3.5-flash-lite"
+        )
+        let flashLiteComplete = await service.retryOutputTokenBudget(
+            after: 8_192, response: complete, modelName: "gemini-3.5-flash-lite"
+        )
+        XCTAssertNil(hydrogenRetry)
+        XCTAssertEqual(flashLiteRetry, 16_384)
+        XCTAssertNil(flashLiteAtCeiling)
+        XCTAssertNil(flashLiteComplete)
+    }
+
     func testMajorProviderFamiliesUseTheirNativeLightControl() {
         defaults.set(SummaryThinkingLevel.light.rawValue, forKey: SummaryThinkingLevel.storageKey)
 
@@ -99,11 +182,12 @@ final class SummaryThinkingTests: XCTestCase {
         )
         XCTAssertTrue(oldMistral.isEmpty)
 
-        let gemini3 = SummaryThinkingModelCatalog.requestOptions(
-            modelName: "gemini-3.7-flash",
+        let hydrogen = SummaryThinkingModelCatalog.requestOptions(
+            modelName: "gemini-4-hydrogen",
             engine: .googleAIStudio
         )
-        XCTAssertEqual(gemini3.thinkingLevel, "low")
+        XCTAssertEqual(hydrogen.thinkingLevel, "low")
+        XCTAssertNil(hydrogen.thinkingBudget)
 
         let geminiFlashLite = SummaryThinkingModelCatalog.requestOptions(
             modelName: "gemini-3.5-flash-lite",
@@ -276,7 +360,7 @@ final class SummaryThinkingTests: XCTestCase {
         let cases: [(String, AIEngineType)] = [
             ("aurora/ornith-1.5-35b-a3b-thinking-gguf", .openAICompatible),
             ("magistral-medium-latest", .mistralAI),
-            ("gemini-3.7-flash", .googleAIStudio),
+            ("gemini-4-hydrogen", .googleAIStudio),
             ("qwen3.5:8b", .localLLM),
             ("qwen3.5-4b", .mlxSwift)
         ]

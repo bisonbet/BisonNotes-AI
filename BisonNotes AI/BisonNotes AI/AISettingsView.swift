@@ -261,8 +261,7 @@ struct AISettingsView: View {
             let modelName = UserDefaults.standard.string(forKey: AppSettingsKeys.ollamaModelName) ?? AppSettingsKeys.Defaults.ollamaModelName
             return modelName
         case .googleAIStudio:
-            let model = UserDefaults.standard.string(forKey: "googleAIStudioModel") ?? "gemini-3.7-flash"
-            return model
+            return GoogleAIStudioModels.currentID()
         case .mlxSwift:
             let model = UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.modelId) ?? MLXSwiftSettingsKeys.defaultModelId
             return model.components(separatedBy: "/").last ?? model
