@@ -108,6 +108,58 @@ final class SummaryThinkingTests: XCTestCase {
         XCTAssertTrue(GoogleAIStudioModels.supportsTemperature("gemini-3.5-flash-lite"))
     }
 
+    func testGoogleAIStudioOutputLimitInPlainAndStructuredRequests() async throws {
+        let service = GoogleAIStudioService()
+        for (model, configuredTokens, expectedBudget) in [
+            ("gemini-4-hydrogen", 4_096, 65_536),
+            ("gemini-4-hydrogen", 8_192, 65_536),
+            ("gemini-3.5-flash-lite", 4_096, 8_192),
+            ("gemini-custom", 4_096, 4_096)
+        ] {
+            let configuration = GoogleAIStudioService.Configuration(
+                selectedModel: model, temperature: nil, maxTokens: configuredTokens, enabled: true, apiKey: ""
+            )
+            for structured in [true, false] {
+                let body = try await service.createRequestBody(
+                    prompt: "Synthetic transcript",
+                    configuration: configuration,
+                    useStructuredOutput: structured
+                )
+                let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let generation = try XCTUnwrap(payload["generationConfig"] as? [String: Any])
+                XCTAssertEqual(generation["maxOutputTokens"] as? Int, expectedBudget, model)
+                XCTAssertEqual(generation["responseMimeType"] as? String, structured ? "application/json" : "text/plain")
+                XCTAssertNil(generation["thinkingConfig"], "Default thinking remains provider-controlled")
+            }
+        }
+    }
+
+    func testGoogleAIStudioTruncationDoesNotRetryAtHydrogenCeiling() async {
+        let service = GoogleAIStudioService()
+        let truncated = Data(
+            #"{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"MAX_TOKENS"}]}"#.utf8
+        )
+        let complete = Data(
+            #"{"candidates":[{"content":{"parts":[{"text":"Done"}]},"finishReason":"STOP"}]}"#.utf8
+        )
+        let hydrogenRetry = await service.retryOutputTokenBudget(
+            after: 65_536, response: truncated, modelName: "gemini-4-hydrogen"
+        )
+        let flashLiteRetry = await service.retryOutputTokenBudget(
+            after: 8_192, response: truncated, modelName: "gemini-3.5-flash-lite"
+        )
+        let flashLiteAtCeiling = await service.retryOutputTokenBudget(
+            after: 32_768, response: truncated, modelName: "gemini-3.5-flash-lite"
+        )
+        let flashLiteComplete = await service.retryOutputTokenBudget(
+            after: 8_192, response: complete, modelName: "gemini-3.5-flash-lite"
+        )
+        XCTAssertNil(hydrogenRetry)
+        XCTAssertEqual(flashLiteRetry, 16_384)
+        XCTAssertNil(flashLiteAtCeiling)
+        XCTAssertNil(flashLiteComplete)
+    }
+
     func testMajorProviderFamiliesUseTheirNativeLightControl() {
         defaults.set(SummaryThinkingLevel.light.rawValue, forKey: SummaryThinkingLevel.storageKey)
 

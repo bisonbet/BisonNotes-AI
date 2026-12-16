@@ -77,15 +77,21 @@ struct GoogleAIStudioSettingsView: View {
                                 .foregroundColor(.secondary)
                         }
 
-                        Text("Max Output Tokens: \(maxTokens)")
-                            .font(.headline)
+                        if selectedModel == GoogleAIStudioModels.defaultID {
+                            Text("Hydrogen allows up to 65,536 tokens per request, including thinking.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            Text("Max Output Tokens: \(maxTokens)")
+                                .font(.headline)
 
-                        Stepper("", value: $maxTokens, in: 1000...8192, step: 512)
-                            .labelsHidden()
+                            Stepper("", value: $maxTokens, in: 1000...8192, step: 512)
+                                .labelsHidden()
 
-                        Text("Maximum tokens in response (Gemini has 1M token context)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                            Text("Maximum tokens in response (Gemini has 1M token context)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     .padding(.vertical, 4)
                 }

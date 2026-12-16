@@ -48,7 +48,7 @@ actor GoogleAIStudioService {
 
     private let baseURL = "https://generativelanguage.googleapis.com/v1beta"
 
-    private struct Configuration: Sendable {
+    struct Configuration: Sendable {
         let selectedModel: String
         let temperature: Double?
         let maxTokens: Int
@@ -249,30 +249,26 @@ actor GoogleAIStudioService {
         request.httpBody = try createRequestBody(
             prompt: prompt,
             configuration: configuration,
-            useStructuredOutput: useStructuredOutput,
-            maxOutputTokens: attemptedBudget
+            useStructuredOutput: useStructuredOutput
         )
         var data = try await performRequest(request, using: session)
 
-        if responseWasTruncated(data) {
-            let grownBudget = min(
-                attemptedBudget * 2,
-                SummaryThinkingModelCatalog.maximumCompletionTokenBudget
+        if let grownBudget = retryOutputTokenBudget(
+            after: attemptedBudget,
+            response: data,
+            modelName: configuration.selectedModel
+        ) {
+            logger.error(
+                "Google AI Studio stopped at the \(attemptedBudget)-token output limit; retrying once with \(grownBudget)"
             )
-
-            if grownBudget > attemptedBudget {
-                logger.error(
-                    "Google AI Studio stopped at the \(attemptedBudget)-token output limit; retrying once with \(grownBudget)"
-                )
-                attemptedBudget = grownBudget
-                request.httpBody = try createRequestBody(
-                    prompt: prompt,
-                    configuration: configuration,
-                    useStructuredOutput: useStructuredOutput,
-                    maxOutputTokens: attemptedBudget
-                )
-                data = try await performRequest(request, using: session)
-            }
+            attemptedBudget = grownBudget
+            request.httpBody = try createRequestBody(
+                prompt: prompt,
+                configuration: configuration,
+                useStructuredOutput: useStructuredOutput,
+                maxOutputTokens: attemptedBudget
+            )
+            data = try await performRequest(request, using: session)
         }
 
         guard !responseWasTruncated(data) else {
@@ -292,12 +288,13 @@ actor GoogleAIStudioService {
 
     // MARK: - Request Creation
 
-    private func createRequestBody(
+    func createRequestBody(
         prompt: String,
         configuration: Configuration,
         useStructuredOutput: Bool,
-        maxOutputTokens: Int
+        maxOutputTokens: Int? = nil
     ) throws -> Data {
+        let maxOutputTokens = maxOutputTokens ?? configuration.outputTokenBudget
         if useStructuredOutput {
             return try createStructuredRequest(
                 prompt: prompt,
@@ -346,6 +343,12 @@ actor GoogleAIStudioService {
         }
 
         return data
+    }
+
+    func retryOutputTokenBudget(after attemptedBudget: Int, response: Data, modelName: String) -> Int? {
+        let ceiling = SummaryThinkingModelCatalog.googleAIStudioCompletionTokenCeiling(for: modelName)
+        guard attemptedBudget < ceiling, responseWasTruncated(response) else { return nil }
+        return min(attemptedBudget * 2, ceiling)
     }
 
     private func responseWasTruncated(_ data: Data) -> Bool {
