@@ -252,8 +252,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
             return UserDefaults.standard.string(forKey: "ollamaModelName")
                 ?? AppSettingsKeys.Defaults.ollamaModelName
         case .googleAIStudio:
-            return UserDefaults.standard.string(forKey: "googleAIStudioModel")
-                ?? "gemini-3.7-flash"
+            return GoogleAIStudioModels.currentID()
         case .mlxSwift:
             return UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.modelId)
                 ?? MLXSwiftSettingsKeys.defaultModelId
@@ -325,7 +324,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         modelName: String,
         normalizedModel model: String
     ) -> SummaryThinkingProfile {
-        if model.contains("gemini-3") || model.contains("gemini3") {
+        if model == GoogleAIStudioModels.defaultID || model.contains("gemini-3") || model.contains("gemini3") {
             return SummaryThinkingProfile(
                 modelName: modelName,
                 support: .controllable(.geminiThinkingLevel)

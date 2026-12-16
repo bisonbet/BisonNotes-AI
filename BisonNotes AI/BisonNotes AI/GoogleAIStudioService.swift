@@ -8,6 +8,39 @@
 import Foundation
 import os.log
 
+enum GoogleAIStudioModels {
+    static let storageKey = "googleAIStudioModel"
+    static let defaultID = "gemini-4-hydrogen"
+    static let availableIDs = [defaultID, "gemini-3.5-flash-lite"]
+
+    static func resolvedID(_ saved: String?) -> String {
+        switch saved {
+        case nil, "gemini-3-flash-preview", "gemini-3.7-flash":
+            return defaultID
+        case "gemini-3.1-flash-lite-preview":
+            return "gemini-3.5-flash-lite"
+        case let saved?:
+            return saved
+        }
+    }
+
+    static func currentID(in defaults: UserDefaults = .standard) -> String {
+        resolvedID(defaults.string(forKey: storageKey))
+    }
+
+    static func migrateSavedSelection(in defaults: UserDefaults = .standard) {
+        guard let saved = defaults.string(forKey: storageKey) else { return }
+        let model = resolvedID(saved)
+        if model != saved {
+            defaults.set(model, forKey: storageKey)
+        }
+    }
+
+    static func supportsTemperature(_ model: String) -> Bool {
+        resolvedID(model) != defaultID
+    }
+}
+
 // MARK: - Google AI Studio Service
 
 actor GoogleAIStudioService {
@@ -17,7 +50,7 @@ actor GoogleAIStudioService {
 
     private struct Configuration: Sendable {
         let selectedModel: String
-        let temperature: Double
+        let temperature: Double?
         let maxTokens: Int
         let enabled: Bool
         let apiKey: String
@@ -34,11 +67,14 @@ actor GoogleAIStudioService {
     }
 
     private func configuration() -> Configuration {
-        Configuration(
-            selectedModel: UserDefaults.standard.string(forKey: "googleAIStudioModel") ?? "gemini-3.7-flash",
-            temperature: UserDefaults.standard.object(forKey: "googleAIStudioTemperature") == nil
-                ? 0.1
-                : UserDefaults.standard.double(forKey: "googleAIStudioTemperature"),
+        let model = GoogleAIStudioModels.currentID()
+        let temperature = UserDefaults.standard.object(forKey: "googleAIStudioTemperature") == nil
+            ? 0.1
+            : UserDefaults.standard.double(forKey: "googleAIStudioTemperature")
+
+        return Configuration(
+            selectedModel: model,
+            temperature: GoogleAIStudioModels.supportsTemperature(model) ? temperature : nil,
             maxTokens: UserDefaults.standard.integer(forKey: "googleAIStudioMaxTokens") > 0
                 ? UserDefaults.standard.integer(forKey: "googleAIStudioMaxTokens")
                 : 8192,
@@ -88,7 +124,7 @@ actor GoogleAIStudioService {
 
     struct GenerationConfig: Codable, Sendable {
         let responseMimeType: String
-        let responseSchema: Schema
+        let responseSchema: Schema?
         let temperature: Double?
         let maxOutputTokens: Int?
         let thinkingConfig: ThinkingConfig?
@@ -158,7 +194,9 @@ actor GoogleAIStudioService {
         logger.info("GoogleAIStudioService: Updating configuration")
         logger.info("API Key: \(configuration.apiKey.isEmpty ? "Not set" : "Set")")
         logger.info("Model: \(configuration.selectedModel)")
-        logger.info("Temperature: \(configuration.temperature)")
+        if let temperature = configuration.temperature {
+            logger.info("Temperature: \(temperature)")
+        }
         logger.info("Max Tokens: \(configuration.maxTokens)")
         logger.info("Enabled: \(configuration.enabled)")
     }
@@ -368,9 +406,11 @@ actor GoogleAIStudioService {
         var generationConfig: [String: Any] = [
             "responseMimeType": "application/json",
             "responseSchema": schemaDict,
-            "temperature": configuration.temperature,
             "maxOutputTokens": maxOutputTokens
         ]
+        if let temperature = configuration.temperature {
+            generationConfig["temperature"] = temperature
+        }
         if let thinkingConfig = geminiThinkingConfig(for: configuration.selectedModel) {
             var thinkingConfigDict: [String: Any] = [:]
             if let thinkingLevel = thinkingConfig.thinkingLevel {
@@ -407,12 +447,9 @@ actor GoogleAIStudioService {
             contents: [Content(parts: [Part(text: prompt)])],
             generationConfig: GenerationConfig(
                 responseMimeType: "text/plain",
-                responseSchema: Schema(
-                    type: "STRING",
-                    properties: [:],
-                    required: [],
-                    propertyOrdering: []
-                ),
+                responseSchema: configuration.selectedModel == GoogleAIStudioModels.defaultID
+                    ? nil
+                    : Schema(type: "STRING", properties: [:], required: [], propertyOrdering: []),
                 temperature: configuration.temperature,
                 maxOutputTokens: maxOutputTokens,
                 thinkingConfig: geminiThinkingConfig(for: configuration.selectedModel)
@@ -780,10 +817,6 @@ actor GoogleAIStudioService {
     // MARK: - Model Loading
 
     func loadAvailableModels() async throws -> [String] {
-        // Return only the specific Gemini models
-        return [
-            "gemini-3.7-flash",
-            "gemini-3.5-flash-lite"
-        ]
+        GoogleAIStudioModels.availableIDs
     }
 }

@@ -109,7 +109,7 @@ Google Calendar.
 | **On Device AI** | Default. MLX Swift with Ternary Bonsai models. | 4 GB+ RAM, model download |
 | **Apple Native** | Apple Intelligence (Foundation Models), fully on-device | iOS 26+ on an Apple Intelligence-capable device |
 | **Mistral AI** | Mistral Large (25.12), Medium (25.08), Small 4 (26.03), Medium 3.5, Magistral Medium (25.09) | API key, internet |
-| **Google AI Studio** | Gemini 3.7 Flash (default), Gemini 3.5 Flash Lite | API key, internet |
+| **Google AI Studio** | Gemini 4 Hydrogen (default), Gemini 3.5 Flash-Lite | API key, internet |
 | **Compatible API** | Any OpenAI-compatible chat-completions server (Nebius, Groq, LiteLLM, a llama.cpp server) | Endpoint, usually an API key |
 | **Ollama** | A local Ollama server, on native macOS only | Ollama running on the Mac |
 

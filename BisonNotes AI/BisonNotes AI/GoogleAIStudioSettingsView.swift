@@ -11,7 +11,7 @@ import os.log
 struct GoogleAIStudioSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @SecureStorage(KeychainSecretStore.googleAIStudioAPIKey) private var apiKey: String = ""
-    @AppStorage("googleAIStudioModel") private var selectedModel: String = "gemini-3.7-flash"
+    @AppStorage(GoogleAIStudioModels.storageKey) private var savedModel = GoogleAIStudioModels.defaultID
     @AppStorage("googleAIStudioTemperature") private var temperature: Double = 0.1
     @AppStorage("googleAIStudioMaxTokens") private var maxTokens: Int = 4096
     @AppStorage("enableGoogleAIStudio") private var isEnabled: Bool = false
@@ -24,10 +24,13 @@ struct GoogleAIStudioSettingsView: View {
 
     let onConfigurationChanged: () -> Void
 
-    private let availableModels = [
-        "gemini-3.7-flash",
-        "gemini-3.5-flash-lite"
-    ]
+    private var selectedModel: String {
+        GoogleAIStudioModels.resolvedID(savedModel)
+    }
+
+    private var modelSelection: Binding<String> {
+        Binding(get: { selectedModel }, set: { savedModel = $0 })
+    }
 
     var body: some View {
         PlatformSettingsNavigationStack {
@@ -52,22 +55,27 @@ struct GoogleAIStudioSettingsView: View {
                         Text("Model")
                             .font(.headline)
 
-                        Picker("Select Model", selection: $selectedModel) {
-                            ForEach(availableModels, id: \.self) { model in
+                        Picker("Select Model", selection: modelSelection) {
+                            ForEach(GoogleAIStudioModels.availableIDs, id: \.self) { model in
                                 Text(model).tag(model)
+                            }
+                            if !GoogleAIStudioModels.availableIDs.contains(selectedModel) {
+                                Text(selectedModel).tag(selectedModel)
                             }
                         }
                         .pickerStyle(MenuPickerStyle())
 
-                        Text("Temperature: \(temperature, specifier: "%.1f")")
-                            .font(.headline)
+                        if GoogleAIStudioModels.supportsTemperature(selectedModel) {
+                            Text("Temperature: \(temperature, specifier: "%.1f")")
+                                .font(.headline)
 
-                        Slider(value: $temperature, in: 0.0...1.0, step: 0.1)
-                            .accentColor(.bisonActionForeground)
+                            Slider(value: $temperature, in: 0.0...1.0, step: 0.1)
+                                .accentColor(.bisonActionForeground)
 
-                        Text("Controls randomness (0.0 = deterministic, 1.0 = very random)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                            Text("Controls randomness (0.0 = deterministic, 1.0 = very random)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
 
                         Text("Max Output Tokens: \(maxTokens)")
                             .font(.headline)
