@@ -672,6 +672,8 @@ class BackgroundProcessingManager: ObservableObject {
     private var externalTaskHandles: [UUID: Task<Void, Never>] = [:]
     /// Reason for the current cancellation — nil means user-initiated cancel
     private var cancellationReason: String?
+    /// Cancellation can arrive while the processing reservation is being saved.
+    private var cancelledPreparationJobIDs: Set<UUID> = []
     /// Maps job ID → old summary ID for regeneration jobs (delete old summary before saving new)
     private var regenerationSummaryIds: [UUID: UUID] = [:]
     private var backgroundTaskID: PlatformBackgroundTask.ID = .invalid
@@ -971,7 +973,11 @@ class BackgroundProcessingManager: ObservableObject {
 
         // Cancel the running task — the Task's catch block will handle
         // status update, cleanup, and processing the next queued job
-        currentTaskHandle?.cancel()
+        if let currentTaskHandle {
+            currentTaskHandle.cancel()
+        } else if let currentJob {
+            cancelledPreparationJobIDs.insert(currentJob.id)
+        }
     }
 
     func cancelQueuedJob(id: UUID) async {
@@ -1258,6 +1264,7 @@ class BackgroundProcessingManager: ObservableObject {
                 level: .error
             )
             jobLoadError = "Processing could not start because the job state could not be saved."
+            cancelledPreparationJobIDs.remove(nextJob.id)
             currentJob = nil
             processingStatus = .ready
             await endBackgroundTask()
@@ -1288,6 +1295,9 @@ class BackgroundProcessingManager: ObservableObject {
             // be reported as a failure.
             var outputCommitted = false
             do {
+                if cancelledPreparationJobIDs.remove(nextJob.id) != nil {
+                    throw CancellationError()
+                }
                 try Task.checkCancellation()
 
                 // Apply battery-aware processing settings
@@ -2104,8 +2114,8 @@ class BackgroundProcessingManager: ObservableObject {
         try Task.checkCancellation()
 
         // Update progress after summarization
-        let summaryProgressJob = job.withProgress(0.8)
-        try await updateJob(summaryProgressJob)
+        try await updateJob(job.withProgress(0.8))
+        try Task.checkCancellation()
 
         // Save summary to Core Data using RecordingWorkflowManager
         let workflowManager = enhancedFileManager.getCoordinator()?.workflowManager
@@ -3568,6 +3578,7 @@ class BackgroundProcessingManager: ObservableObject {
 
         // Clear from memory
         activeJobs.removeAll { deletedJobIDs.contains($0.id) }
+        cancelledPreparationJobIDs.subtract(deletedJobIDs)
         recoveryIssues.removeAll()
         currentJob = nil
 

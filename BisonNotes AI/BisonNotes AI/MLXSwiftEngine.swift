@@ -1037,7 +1037,9 @@ private actor MLXSwiftService {
     }
 
     private func generate(prompt: String) async throws -> String {
+        try Task.checkCancellation()
         let container = try await loadContainer()
+        try Task.checkCancellation()
         let parameters = GenerateParameters(
             maxTokens: configuredGenerationTokenBudget,
             maxKVSize: configuredContextTokens,
@@ -1068,6 +1070,7 @@ private actor MLXSwiftService {
         )
 
         let response = try await session.respond(to: prompt)
+        try Task.checkCancellation()
         return MLXSwiftResponseParser.stripThinking(from: response)
     }
 

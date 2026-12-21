@@ -21,10 +21,10 @@ actor OpenAICompatibleService {
 
     // MARK: - Initialization
 
-    init(config: OpenAICompatibleConfig) {
+    init(config: OpenAICompatibleConfig, sessionConfiguration: URLSessionConfiguration = .default) {
         self.config = config
 
-        let sessionConfig = URLSessionConfiguration.default
+        let sessionConfig = sessionConfiguration
         sessionConfig.timeoutIntervalForRequest = config.timeout
         sessionConfig.timeoutIntervalForResource = config.timeout * 2
         self.session = URLSession(configuration: sessionConfig, delegate: EndpointRedirectGuard.shared, delegateQueue: nil)
@@ -464,10 +464,13 @@ actor OpenAICompatibleService {
             return apiResponse
 
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             if let summarizationError = error as? SummarizationError {
                 throw summarizationError
             }
-            AppLog.shared.networking("Compatible API request failed: \(error)", level: .error)
+            AppLog.shared.networking("Compatible API request failed: \(error.localizedDescription)", level: .error)
             throw SummarizationError.aiServiceUnavailable(service: "Compatible API request failed: \(error.localizedDescription)")
         }
     }
