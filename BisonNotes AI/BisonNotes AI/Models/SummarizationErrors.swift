@@ -43,9 +43,11 @@ enum SummarizationError: Error, LocalizedError {
         case .responseTruncated(let service, let tokenLimit, let reasoningTokens):
             if let reasoningTokens, reasoningTokens > 0 {
                 return "\(service) hit its \(tokenLimit)-token output limit before finishing. "
-                    + "\(reasoningTokens) of those tokens were the model's own thinking, leaving too few for the summary."
+                    + "\(reasoningTokens) of those tokens were the model's own thinking, leaving too few for the summary. "
+                    + "Increase Max Tokens in Settings, choose a model with a larger output limit, or shorten the transcript."
             }
-            return "\(service) hit its \(tokenLimit)-token output limit before finishing the summary."
+            return "\(service) hit its \(tokenLimit)-token output limit before finishing the summary. "
+                + "Increase Max Tokens in Settings, choose a model with a larger output limit, or shorten the transcript."
         }
     }
 
@@ -74,7 +76,18 @@ enum SummarizationError: Error, LocalizedError {
         case .contentSafetyBlock:
             return "This transcript triggered safety filters on this AI engine. Try a different AI engine in Settings (e.g., Mistral, Gemini, or a compatible API)."
         case .responseTruncated:
-            return "Raise Max Tokens for this engine in Settings, or pick a model that does not spend most of its output on thinking."
+            return "Increase Max Tokens for this engine in Settings, choose a model with a larger output limit, or shorten the transcript."
         }
+    }
+}
+
+/// Re-throws cancellation and output-limit errors that fallback paths must not hide.
+func rethrowTerminalSummarizationError(_ error: Error) throws {
+    if Task.isCancelled || error is CancellationError {
+        throw CancellationError()
+    }
+    if let summarizationError = error as? SummarizationError,
+       case .responseTruncated = summarizationError {
+        throw summarizationError
     }
 }

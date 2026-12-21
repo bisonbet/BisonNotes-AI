@@ -207,37 +207,17 @@ actor GoogleAIStudioService {
         // be held to the same endpoint policy as every other AI service's.
         let session = URLSession(configuration: config, delegate: EndpointRedirectGuard.shared, delegateQueue: nil)
 
-        var attemptedBudget = configuration.outputTokenBudget
+        let attemptedBudget = configuration.outputTokenBudget
         request.httpBody = try createRequestBody(
             prompt: prompt,
             configuration: configuration,
             useStructuredOutput: useStructuredOutput,
             maxOutputTokens: attemptedBudget
         )
-        var data = try await performRequest(request, using: session)
-
-        if responseWasTruncated(data) {
-            let grownBudget = min(
-                attemptedBudget * 2,
-                SummaryThinkingModelCatalog.maximumCompletionTokenBudget
-            )
-
-            if grownBudget > attemptedBudget {
-                logger.error(
-                    "Google AI Studio stopped at the \(attemptedBudget)-token output limit; retrying once with \(grownBudget)"
-                )
-                attemptedBudget = grownBudget
-                request.httpBody = try createRequestBody(
-                    prompt: prompt,
-                    configuration: configuration,
-                    useStructuredOutput: useStructuredOutput,
-                    maxOutputTokens: attemptedBudget
-                )
-                data = try await performRequest(request, using: session)
-            }
-        }
+        let data = try await performRequest(request, using: session)
 
         guard !responseWasTruncated(data) else {
+            logger.error("Google AI Studio stopped at the configured \(attemptedBudget)-token output limit")
             throw SummarizationError.responseTruncated(
                 service: "Google AI Studio (\(configuration.selectedModel))",
                 tokenLimit: attemptedBudget,

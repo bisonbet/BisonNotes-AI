@@ -97,24 +97,7 @@ struct ChatCompletionRequest: Codable, Sendable {
         self.chatTemplateKwargs = chatTemplateKwargs
     }
 
-    /// A copy of this request with a larger output budget, used to retry once
-    /// after a reasoning pass consumed the original budget.
-    func withMaxCompletionTokens(_ tokens: Int) -> ChatCompletionRequest {
-        ChatCompletionRequest(
-            model: model,
-            messages: messages,
-            temperature: temperature,
-            maxCompletionTokens: tokens,
-            topP: topP,
-            frequencyPenalty: frequencyPenalty,
-            presencePenalty: presencePenalty,
-            responseFormat: responseFormat,
-            reasoningEffort: reasoningEffort,
-            enableThinking: enableThinking,
-            thinkingBudget: thinkingBudget,
-            chatTemplateKwargs: chatTemplateKwargs
-        )
-    }
+
 }
 
 // MARK: - Message Content Models

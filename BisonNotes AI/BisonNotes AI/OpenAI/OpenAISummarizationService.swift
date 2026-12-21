@@ -352,44 +352,30 @@ actor OpenAICompatibleService {
         )
     }
 
-    /// Sends a request and returns the first choice, growing the output budget
-    /// once when the provider stopped at the limit instead of at the end of the
-    /// answer. A truncated response is never handed to the parsers: partial JSON
-    /// surfaces as a malformed structured response, which hides the real cause.
+    /// Sends one request and reports provider truncation as a typed terminal error.
     private func requestCompletion(_ request: ChatCompletionRequest) async throws -> Choice {
-        var attemptedBudget = request.maxCompletionTokens ?? config.maxTokens
-        var response = try await makeAPICall(request: request)
-        var choice = try firstChoice(of: response)
-
-        if choice.wasTruncatedByTokenLimit {
-            let grownBudget = min(
-                attemptedBudget * 2,
-                SummaryThinkingModelCatalog.maximumCompletionTokenBudget
-            )
-
-            if grownBudget > attemptedBudget {
-                let reasoningDescription = response.usage?.reasoningTokens.map { "\($0)" } ?? "unreported"
-                AppLog.shared.networking(
-                    "Compatible API stopped at the \(attemptedBudget)-token output limit "
-                        + "(reasoning tokens: \(reasoningDescription)); retrying once with \(grownBudget)",
-                    level: .error
-                )
-
-                attemptedBudget = grownBudget
-                response = try await makeAPICall(request: request.withMaxCompletionTokens(grownBudget))
-                choice = try firstChoice(of: response)
-            }
-        }
+        let attemptedBudget = request.maxCompletionTokens ?? config.maxTokens
+        let response = try await makeAPICall(request: request)
+        let choice = try firstChoice(of: response)
 
         guard !choice.wasTruncatedByTokenLimit else {
+            AppLog.shared.networking("Compatible API stopped at the configured \(attemptedBudget)-token output limit", level: .error)
             throw SummarizationError.responseTruncated(
                 service: "Compatible API (\(config.effectiveModelId))",
                 tokenLimit: attemptedBudget,
                 reasoningTokens: response.usage?.reasoningTokens
             )
         }
-
         return choice
+    }
+
+    private static func isOutputLimitError(_ message: String) -> Bool {
+        let normalized = message.lowercased()
+        let outputLimitSignals = [
+            "maximum output tokens exceeded", "max output tokens exceeded", "output token limit exceeded",
+            "max_tokens limit reached", "completion token limit reached", "finish_reason=length"
+        ]
+        return outputLimitSignals.contains { normalized.contains($0) }
     }
 
     private func firstChoice(of response: ChatCompletionResponse) throws -> Choice {
@@ -451,8 +437,16 @@ actor OpenAICompatibleService {
             if httpResponse.statusCode != 200 {
                 // Try to parse error response
                 if let errorResponse = try? JSONDecoder().decode(CompatibleAPIErrorResponse.self, from: data) {
-                    AppLog.shared.networking("Compatible API error: \(errorResponse.error.message)", level: .error)
-                    throw SummarizationError.aiServiceUnavailable(service: "Compatible API error: \(errorResponse.error.message)")
+                    let message = errorResponse.error.message
+                    AppLog.shared.networking("Compatible API error: \(message)", level: .error)
+                    if Self.isOutputLimitError(message) {
+                        throw SummarizationError.responseTruncated(
+                            service: "Compatible API (\(config.effectiveModelId))",
+                            tokenLimit: request.maxCompletionTokens ?? config.maxTokens,
+                            reasoningTokens: nil
+                        )
+                    }
+                    throw SummarizationError.aiServiceUnavailable(service: "Compatible API error: \(message)")
                 } else {
                     AppLog.shared.networking("Compatible API error: HTTP \(httpResponse.statusCode)", level: .error)
                     throw SummarizationError.aiServiceUnavailable(service: "Compatible API error: HTTP \(httpResponse.statusCode)")
@@ -470,6 +464,9 @@ actor OpenAICompatibleService {
             return apiResponse
 
         } catch {
+            if let summarizationError = error as? SummarizationError {
+                throw summarizationError
+            }
             AppLog.shared.networking("Compatible API request failed: \(error)", level: .error)
             throw SummarizationError.aiServiceUnavailable(service: "Compatible API request failed: \(error.localizedDescription)")
         }

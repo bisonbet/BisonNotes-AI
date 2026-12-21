@@ -712,6 +712,7 @@ class OllamaService: ObservableObject {
             return result
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Structured outputs failed, falling back to traditional prompting: \(error.localizedDescription)")
         }
 
@@ -942,6 +943,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Standard tool calling failed, falling back to traditional prompting: \(error.localizedDescription)")
             return nil
         }
@@ -1532,6 +1534,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Standard tool calling failed for complete processing: \(error.localizedDescription)")
             return nil
         }
@@ -1657,6 +1660,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Qwen tool calling failed, falling back: \(error.localizedDescription)")
             return nil
         }
@@ -1727,6 +1731,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Qwen tool calling failed for complete processing: \(error.localizedDescription)")
             return nil
         }
@@ -2084,6 +2089,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: GPT-OSS tool calling failed, falling back: \(error.localizedDescription)")
             return nil
         }
@@ -2112,6 +2118,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: GPT-OSS tool calling failed for complete processing: \(error.localizedDescription)")
             return nil
         }
@@ -2317,6 +2324,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Magistral tool calling failed, falling back: \(error.localizedDescription)")
             return nil
         }
@@ -2345,6 +2353,7 @@ class OllamaService: ObservableObject {
             return nil
 
         } catch {
+            try rethrowTerminalSummarizationError(error)
             AppLog.shared.networking("OllamaService: Magistral tool calling failed for complete processing: \(error.localizedDescription)")
             return nil
         }
@@ -2733,46 +2742,23 @@ class OllamaService: ObservableObject {
         )
     }
 
-    /// Sends a generate request and grows the output budget once when Ollama
-    /// stopped at `num_predict` instead of at the end of the answer. A truncated
-    /// payload is never returned to the parsers: partial JSON surfaces as a
-    /// malformed response, which hides the real cause from the user.
+    /// Sends one generate request and reports output-limit truncation as terminal.
     private func sendGenerateRequest(
         model: String,
         budget: Int,
         label: String,
         makeRequest: (Int) -> OllamaGenerateRequest
     ) async throws -> OllamaGenerateResponse {
-        var attemptedBudget = budget
-        var generateResponse = try await performGenerate(makeRequest(attemptedBudget), label: label)
-
-        if generateResponse.wasTruncatedByTokenLimit {
-            let grownBudget = min(
-                attemptedBudget * 2,
-                SummaryThinkingModelCatalog.maximumCompletionTokenBudget
-            )
-
-            if grownBudget > attemptedBudget {
-                AppLog.shared.networking(
-                    "OllamaService: \(label) stopped at the \(attemptedBudget)-token num_predict limit; "
-                        + "retrying once with \(grownBudget)",
-                    level: .error
-                )
-
-                attemptedBudget = grownBudget
-                generateResponse = try await performGenerate(makeRequest(attemptedBudget), label: label)
-            }
-        }
-
-        guard !generateResponse.wasTruncatedByTokenLimit else {
+        let response = try await performGenerate(makeRequest(budget), label: label)
+        guard !response.wasTruncatedByTokenLimit else {
+            AppLog.shared.networking("OllamaService: \(label) stopped at configured \(budget)-token num_predict limit", level: .error)
             throw SummarizationError.responseTruncated(
                 service: "Ollama (\(model))",
-                tokenLimit: attemptedBudget,
+                tokenLimit: budget,
                 reasoningTokens: nil
             )
         }
-
-        return generateResponse
+        return response
     }
 
     private func performGenerate(

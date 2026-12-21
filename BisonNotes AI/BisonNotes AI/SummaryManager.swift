@@ -809,9 +809,11 @@ class SummaryManager: ObservableObject {
             if let sumError = error as? SummarizationError, case .contentSafetyBlock = sumError {
                 throw sumError
             }
-            // Truncation is deterministic and the engine already retried with a
-            // larger output budget; another pass would fail the same way.
+            // Output-limit failures are terminal for this configured request.
+            // Surface the typed reason and recovery guidance without resubmitting.
             if let sumError = error as? SummarizationError, case .responseTruncated = sumError {
+                AppLog.shared.summarization("AI output limit reached; no retry submitted: \(sumError.localizedDescription)", level: .error)
+                handleError(sumError, context: "Enhanced Summary Generation", recordingName: recordingName)
                 throw sumError
             }
             // Check for guardrail violations that weren't caught at the engine level

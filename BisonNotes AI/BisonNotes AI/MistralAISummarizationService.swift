@@ -198,41 +198,20 @@ class MistralAISummarizationService {
         )
     }
 
-    /// Sends a request and returns the first choice, growing the output budget
-    /// once when the provider stopped at the limit instead of at the end of the
-    /// answer. A truncated response is never handed to the parsers: partial JSON
-    /// surfaces as a malformed structured response, which hides the real cause.
+    /// Sends one request and reports provider truncation as a typed terminal error.
     private func requestCompletion(_ request: MistralChatCompletionRequest) async throws -> Choice {
-        var attemptedBudget = request.maxTokens ?? config.maxTokens
-        var response = try await makeAPICall(request: request)
-        var choice = try firstChoice(of: response)
-
-        if choice.wasTruncatedByTokenLimit {
-            let grownBudget = min(
-                attemptedBudget * 2,
-                SummaryThinkingModelCatalog.maximumCompletionTokenBudget
-            )
-
-            if grownBudget > attemptedBudget {
-                let reasoningDescription = response.usage?.reasoningTokens.map { "\($0)" } ?? "unreported"
-                logger.error("""
-                    Mistral AI stopped at the \(attemptedBudget, privacy: .public)-token output limit                     (reasoning tokens: \(reasoningDescription, privacy: .public));                     retrying once with \(grownBudget, privacy: .public)
-                    """)
-
-                attemptedBudget = grownBudget
-                response = try await makeAPICall(request: request.withMaxTokens(grownBudget))
-                choice = try firstChoice(of: response)
-            }
-        }
+        let attemptedBudget = request.maxTokens ?? config.maxTokens
+        let response = try await makeAPICall(request: request)
+        let choice = try firstChoice(of: response)
 
         guard !choice.wasTruncatedByTokenLimit else {
+            AppLog.shared.networking("Mistral AI stopped at the configured \(attemptedBudget)-token output limit", level: .error)
             throw SummarizationError.responseTruncated(
                 service: "Mistral AI (\(config.model.rawValue))",
                 tokenLimit: attemptedBudget,
                 reasoningTokens: response.usage?.reasoningTokens
             )
         }
-
         return choice
     }
 

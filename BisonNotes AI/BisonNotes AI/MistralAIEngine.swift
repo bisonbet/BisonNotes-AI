@@ -353,6 +353,11 @@ class MistralAIEngine: SummarizationEngine, ConnectionTestable {
                         try await Task.sleep(nanoseconds: delay)
                     }
                 } catch {
+                    if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                    if let summarizationError = error as? SummarizationError,
+                       case .responseTruncated = summarizationError {
+                        throw summarizationError
+                    }
                     retryCount += 1
                     if retryCount <= maxRetries {
                         logger.warning("Failed to process Mistral chunk \(index + 1), retrying (\(retryCount)/\(maxRetries)): \(error.localizedDescription)")
