@@ -31,6 +31,7 @@ struct OpenAICompatibleSettingsView: View {
     @State private var showingModelFetchError = false
     @State private var modelFetchError = ""
     @State private var useDynamicModels = false
+    @State private var manualReasoningEffort = "auto"
 
     @Environment(\.dismiss) private var dismiss
 
@@ -133,6 +134,7 @@ struct OpenAICompatibleSettingsView: View {
         modelFetchError = ""
         manualFormatOverride = false
         manualFormat = "string"
+        manualReasoningEffort = "auto"
     }
 
     var body: some View {
@@ -176,6 +178,7 @@ struct OpenAICompatibleSettingsView: View {
                 Text("Get your API key from your provider:\n\n• OpenRouter: openrouter.ai\n• Together AI: api.together.xyz\n• Groq: console.groq.com\n• Replicate: replicate.com\n• Fireworks AI: fireworks.ai\n• Local services (LiteLLM, vLLM, LocalAI): May not require a real key, use any value like 'local'")
             }
             .onAppear {
+                loadManualReasoningEffort()
                 // Auto-enable when this is the selected engine
                 let selectedEngine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? ""
                 if selectedEngine == "OpenAI API Compatible" && !enableOpenAICompatible {
@@ -476,11 +479,54 @@ struct OpenAICompatibleSettingsView: View {
         Section {
             temperatureControl
             maxTokensControl
+            if supportsManualReasoningOverride {
+                reasoningEffortControl
+            }
         } header: {
             Text("Generation Parameters")
         } footer: {
             Text("Fine-tune the AI's behavior. Lower temperature for consistent results, higher for more creative summaries.")
         }
+    }
+
+    private var supportsManualReasoningOverride: Bool {
+        !selectedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var reasoningEffortControl: some View {
+        Picker("Reasoning Effort", selection: Binding(
+            get: { manualReasoningEffort },
+            set: { selected in
+                manualReasoningEffort = selected
+                UserDefaults.standard.set(
+                    selected,
+                    forKey: SummaryThinkingModelCatalog.compatibleEffortOverrideKey(
+                        modelName: selectedModel,
+                        baseURL: baseURL
+                    )
+                )
+            }
+        )) {
+            Text("Auto").tag("auto")
+            Text("Provider Default").tag("provider-default")
+            Text("Low").tag("low")
+            Text("High").tag("high")
+            let model = selectedModel.lowercased().replacingOccurrences(of: "_", with: "-")
+            if model.contains("inkling") {
+                Text("Off").tag("none")
+                Text("Minimal").tag("minimal")
+                Text("Medium").tag("medium")
+            }
+        }
+        .onChange(of: selectedModel) { loadManualReasoningEffort() }
+        .onChange(of: baseURL) { loadManualReasoningEffort() }
+    }
+
+    private func loadManualReasoningEffort() {
+        manualReasoningEffort = SummaryThinkingModelCatalog.compatibleEffortOverride(
+            modelName: selectedModel,
+            baseURL: baseURL
+        ) ?? "auto"
     }
 
     private var temperatureControl: some View {

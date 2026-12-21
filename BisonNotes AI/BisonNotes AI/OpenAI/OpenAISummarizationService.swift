@@ -60,9 +60,16 @@ actor OpenAICompatibleService {
             chatTemplateKwargs: thinkingOptions.chatTemplateKwargs
         )
 
-        let choice = try await requestCompletion(request)
+        let completion = try await requestCompletion(request)
+        let choice = completion.choice
 
-        return SummaryThinkingResponseCleaner.stripDelimitedThinking(from: choice.message.content)
+        return try CompatibleResponseGuard.validatedContent(
+            choice.message.content,
+            model: config.effectiveModelId,
+            finishReason: choice.finishReason,
+            requestedBudget: completionTokenBudget,
+            usage: completion.usage
+        )
     }
 
     func extractTasks(from text: String) async throws -> [TaskItem] {
@@ -86,9 +93,15 @@ actor OpenAICompatibleService {
             chatTemplateKwargs: nil
         )
 
-        let choice = try await requestCompletion(request)
-
-        return try ChatCompletionResponseParser.parseTasksFromJSON(choice.message.content)
+        let completion = try await requestCompletion(request)
+        let content = try CompatibleResponseGuard.validatedContent(
+            completion.choice.message.content,
+            model: config.effectiveModelId,
+            finishReason: completion.choice.finishReason,
+            requestedBudget: metadataTokenBudget,
+            usage: completion.usage
+        )
+        return try ChatCompletionResponseParser.parseTasksFromJSON(content)
     }
 
     func extractReminders(from text: String) async throws -> [ReminderItem] {
@@ -112,9 +125,15 @@ actor OpenAICompatibleService {
             chatTemplateKwargs: nil
         )
 
-        let choice = try await requestCompletion(request)
-
-        return try ChatCompletionResponseParser.parseRemindersFromJSON(choice.message.content)
+        let completion = try await requestCompletion(request)
+        let content = try CompatibleResponseGuard.validatedContent(
+            completion.choice.message.content,
+            model: config.effectiveModelId,
+            finishReason: completion.choice.finishReason,
+            requestedBudget: metadataTokenBudget,
+            usage: completion.usage
+        )
+        return try ChatCompletionResponseParser.parseRemindersFromJSON(content)
     }
 
     func extractTitles(from text: String) async throws -> [TitleItem] {
@@ -127,63 +146,6 @@ actor OpenAICompatibleService {
     func classifyContent(_ text: String) async throws -> ContentType {
         // Use enhanced ContentAnalyzer for classification
         return ContentAnalyzer.classifyContent(text)
-    }
-
-    func processComplete(text: String) async throws -> SummarizationResult {
-        // First classify the content
-        let contentType = try await classifyContent(text)
-        let summaryPrompt = SummaryPromptComposer.current
-        let comedyMode = summaryPrompt.effectiveComedyMode
-        let detailLevel = summaryPrompt.detailLevel
-
-        // Create a comprehensive prompt for all tasks
-        let systemPrompt = ChatCompletionPromptGenerator.createSystemPrompt(for: .complete, contentType: contentType)
-        let userPrompt = ChatCompletionPromptGenerator.createUserPrompt(for: .complete, text: text)
-
-        let completionTemperature = effectiveTemperature(config.temperature, comedyMode: comedyMode)
-        let temperatureDescription = completionTemperature.map { String(format: "%.1f", $0) } ?? "reasoning-default"
-        AppLog.shared.networking(
-            "Compatible API complete prompt settings: detail=\(detailLevel.displayName), "
-                + "comedy=\(comedyMode.rawValue), \(summaryPrompt.logDescription), temperature=\(temperatureDescription)",
-            level: .debug
-        )
-
-        // Use the cached message format. Compatible endpoints vary widely in
-        // their support for response_format, so flexible parsing is safer.
-        let messages = [
-            ChatMessage(role: "system", content: systemPrompt, format: cachedMessageFormat),
-            ChatMessage(role: "user", content: userPrompt, format: cachedMessageFormat)
-        ]
-
-        let request = ChatCompletionRequest(
-            model: config.effectiveModelId,
-            messages: messages,
-            temperature: completionTemperature,
-            maxCompletionTokens: completionTokenBudget,
-            responseFormat: nil,
-            reasoningEffort: reasoningEffort(),
-            enableThinking: thinkingOptions.enableThinking,
-            thinkingBudget: thinkingOptions.thinkingBudget,
-            chatTemplateKwargs: thinkingOptions.chatTemplateKwargs
-        )
-
-        AppLog.shared.networking("Provider: \(config.baseURL), format: \(cachedMessageFormat.displayName), response_format: none", level: .debug)
-
-        let choice = try await requestCompletion(request)
-
-        // Parse the JSON response with flexible envelope handling while keeping
-        // the complete metadata contract strict.
-        let cleanedContent = SummaryThinkingResponseCleaner.stripDelimitedThinking(
-            from: choice.message.content
-        )
-        let result = try ChatCompletionResponseParser.parseCompleteResponseFromJSON(cleanedContent)
-        return SummarizationResult(
-            summary: SummaryThinkingResponseCleaner.stripDelimitedThinking(from: result.summary),
-            tasks: result.tasks,
-            reminders: result.reminders,
-            titles: result.titles,
-            contentType: contentType
-        )
     }
 
     func testConnection() async -> Bool {
@@ -353,29 +315,39 @@ actor OpenAICompatibleService {
     }
 
     /// Sends one request and reports provider truncation as a typed terminal error.
-    private func requestCompletion(_ request: ChatCompletionRequest) async throws -> Choice {
+    private func requestCompletion(_ request: ChatCompletionRequest) async throws -> (choice: Choice, usage: Usage?) {
         let attemptedBudget = request.maxCompletionTokens ?? config.maxTokens
         let response = try await makeAPICall(request: request)
         let choice = try firstChoice(of: response)
 
         guard !choice.wasTruncatedByTokenLimit else {
-            AppLog.shared.networking("Compatible API stopped at the configured \(attemptedBudget)-token output limit", level: .error)
+            CompatibleResponseGuard.logFailure(
+                model: config.effectiveModelId,
+                finishReason: choice.finishReason,
+                requestedBudget: attemptedBudget,
+                usage: response.usage
+            )
             throw SummarizationError.responseTruncated(
                 service: "Compatible API (\(config.effectiveModelId))",
                 tokenLimit: attemptedBudget,
                 reasoningTokens: response.usage?.reasoningTokens
             )
         }
-        return choice
+        return (choice, response.usage)
     }
 
-    private static func isOutputLimitError(_ message: String) -> Bool {
-        let normalized = message.lowercased()
-        let outputLimitSignals = [
+    private static func isOutputLimitError(_ message: String, code: String?, type: String?) -> Bool {
+        let normalizedMessage = message.lowercased()
+        let normalizedCode = code?.lowercased() ?? ""
+        let normalizedType = type?.lowercased() ?? ""
+        let structuredSignals = ["max_tokens", "max_output_tokens", "length"]
+        let messageSignals = [
             "maximum output tokens exceeded", "max output tokens exceeded", "output token limit exceeded",
             "max_tokens limit reached", "completion token limit reached", "finish_reason=length"
         ]
-        return outputLimitSignals.contains { normalized.contains($0) }
+        return structuredSignals.contains(normalizedCode)
+            || structuredSignals.contains(normalizedType)
+            || messageSignals.contains { normalizedMessage.contains($0) }
     }
 
     private func firstChoice(of response: ChatCompletionResponse) throws -> Choice {
@@ -438,15 +410,21 @@ actor OpenAICompatibleService {
                 // Try to parse error response
                 if let errorResponse = try? JSONDecoder().decode(CompatibleAPIErrorResponse.self, from: data) {
                     let message = errorResponse.error.message
-                    AppLog.shared.networking("Compatible API error: \(message)", level: .error)
-                    if Self.isOutputLimitError(message) {
+                    if Self.isOutputLimitError(message, code: errorResponse.error.code, type: errorResponse.error.type) {
+                        CompatibleResponseGuard.logFailure(
+                            model: config.effectiveModelId,
+                            finishReason: "http_\(httpResponse.statusCode)",
+                            requestedBudget: request.maxCompletionTokens ?? config.maxTokens,
+                            usage: nil
+                        )
                         throw SummarizationError.responseTruncated(
                             service: "Compatible API (\(config.effectiveModelId))",
                             tokenLimit: request.maxCompletionTokens ?? config.maxTokens,
                             reasoningTokens: nil
                         )
                     }
-                    throw SummarizationError.aiServiceUnavailable(service: "Compatible API error: \(message)")
+                    AppLog.shared.networking("Compatible API request failed with HTTP \(httpResponse.statusCode)", level: .error)
+                    throw SummarizationError.aiServiceUnavailable(service: "Compatible API error: HTTP \(httpResponse.statusCode): \(message)")
                 } else {
                     AppLog.shared.networking("Compatible API error: HTTP \(httpResponse.statusCode)", level: .error)
                     throw SummarizationError.aiServiceUnavailable(service: "Compatible API error: HTTP \(httpResponse.statusCode)")
@@ -473,5 +451,131 @@ actor OpenAICompatibleService {
             AppLog.shared.networking("Compatible API request failed: \(error.localizedDescription)", level: .error)
             throw SummarizationError.aiServiceUnavailable(service: "Compatible API request failed: \(error.localizedDescription)")
         }
+    }
+}
+
+extension OpenAICompatibleService {
+    func processComplete(text: String) async throws -> SummarizationResult {
+        let chunks = try CompatibleResponseGuard.transcriptChunks(
+            text,
+            model: config.effectiveModelId,
+            baseURL: config.baseURL
+        )
+        guard chunks.count > 1 else { return try await processCompleteSingle(text: text) }
+
+        var results: [SummarizationResult] = []
+        for (index, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            AppLog.shared.networking("Compatible API processing transcript chunk \(index + 1)/\(chunks.count)", level: .debug)
+            results.append(try await processCompleteSingle(text: chunk))
+            try Task.checkCancellation()
+        }
+
+        let contentType = results.first?.contentType ?? .general
+        let summaries = results.map(\.summary)
+        let synthesizedSummary = try await synthesizeChunkSummaries(summaries, contentType: contentType)
+        return SummarizationResult(
+            summary: synthesizedSummary,
+            tasks: results.flatMap(\.tasks),
+            reminders: results.flatMap(\.reminders),
+            titles: results.flatMap(\.titles),
+            contentType: contentType
+        )
+    }
+
+    private func synthesizeChunkSummaries(
+        _ summaries: [String],
+        contentType: ContentType
+    ) async throws -> String {
+        var level = summaries
+        for _ in 0..<4 {
+            try Task.checkCancellation()
+            let joined = level.joined(separator: "\n\n")
+            if TokenManager.getTokenCount(joined) <= 12_000 {
+                return try await generateSummary(from: joined, contentType: contentType)
+            }
+            let groups = TokenManager.chunkText(joined, maxTokens: 12_000)
+                .flatMap(CompatibleResponseGuard.splitOversizedChunk)
+            guard groups.count < level.count else { break }
+            var reduced: [String] = []
+            for group in groups {
+                try Task.checkCancellation()
+                reduced.append(try await generateSummary(from: group, contentType: contentType))
+            }
+            level = reduced
+        }
+        throw SummarizationError.unusableModelResponse(
+            service: "Compatible API (\(config.effectiveModelId))",
+            reason: "the chunk summaries could not be reduced to a safe synthesis prompt"
+        )
+    }
+
+    private func processCompleteSingle(text: String) async throws -> SummarizationResult {
+        // First classify the content
+        let contentType = try await classifyContent(text)
+        let summaryPrompt = SummaryPromptComposer.current
+        let comedyMode = summaryPrompt.effectiveComedyMode
+        let detailLevel = summaryPrompt.detailLevel
+
+        // Create a comprehensive prompt for all tasks
+        let systemPrompt = ChatCompletionPromptGenerator.createSystemPrompt(for: .complete, contentType: contentType)
+        let userPrompt = ChatCompletionPromptGenerator.createUserPrompt(for: .complete, text: text)
+
+        let completionTemperature = effectiveTemperature(config.temperature, comedyMode: comedyMode)
+        let temperatureDescription = completionTemperature.map { String(format: "%.1f", $0) } ?? "reasoning-default"
+        AppLog.shared.networking(
+            "Compatible API complete prompt settings: detail=\(detailLevel.displayName), "
+                + "comedy=\(comedyMode.rawValue), \(summaryPrompt.logDescription), temperature=\(temperatureDescription)",
+            level: .debug
+        )
+
+        // Use the cached message format. Compatible endpoints vary widely in
+        // their support for response_format, so flexible parsing is safer.
+        let messages = [
+            ChatMessage(role: "system", content: systemPrompt, format: cachedMessageFormat),
+            ChatMessage(role: "user", content: userPrompt, format: cachedMessageFormat)
+        ]
+
+        let request = ChatCompletionRequest(
+            model: config.effectiveModelId,
+            messages: messages,
+            temperature: completionTemperature,
+            maxCompletionTokens: completionTokenBudget,
+            responseFormat: nil,
+            reasoningEffort: reasoningEffort(),
+            enableThinking: thinkingOptions.enableThinking,
+            thinkingBudget: thinkingOptions.thinkingBudget,
+            chatTemplateKwargs: thinkingOptions.chatTemplateKwargs
+        )
+
+        AppLog.shared.networking("Provider: \(config.baseURL), format: \(cachedMessageFormat.displayName), response_format: none", level: .debug)
+
+        let completion = try await requestCompletion(request)
+        let choice = completion.choice
+
+        // Parse the JSON response with flexible envelope handling while keeping
+        // the complete metadata contract strict.
+        let cleanedContent = try CompatibleResponseGuard.validatedContent(
+            choice.message.content,
+            model: config.effectiveModelId,
+            finishReason: choice.finishReason,
+            requestedBudget: completionTokenBudget,
+            usage: completion.usage
+        )
+        let result = try ChatCompletionResponseParser.parseCompleteResponseFromJSON(cleanedContent)
+        let summary = try CompatibleResponseGuard.validatedContent(
+            result.summary,
+            model: config.effectiveModelId,
+            finishReason: choice.finishReason,
+            requestedBudget: completionTokenBudget,
+            usage: completion.usage
+        )
+        return SummarizationResult(
+            summary: summary,
+            tasks: result.tasks,
+            reminders: result.reminders,
+            titles: result.titles,
+            contentType: contentType
+        )
     }
 }

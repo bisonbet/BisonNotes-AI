@@ -816,6 +816,11 @@ class SummaryManager: ObservableObject {
                 handleError(sumError, context: "Enhanced Summary Generation", recordingName: recordingName)
                 throw sumError
             }
+            if let sumError = error as? SummarizationError, case .unusableModelResponse = sumError {
+                AppLog.shared.summarization("Compatible model returned unusable output; no retry submitted: \(sumError.localizedDescription)", level: .error)
+                handleError(sumError, context: "Enhanced Summary Generation", recordingName: recordingName)
+                throw sumError
+            }
             // Check for guardrail violations that weren't caught at the engine level
             let errorDesc = String(describing: error)
             if errorDesc.contains("guardrailViolation") || errorDesc.contains("unsafe content") {

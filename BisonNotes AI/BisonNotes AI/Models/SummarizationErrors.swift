@@ -15,6 +15,7 @@ enum SummarizationError: Error, LocalizedError {
     case configurationRequired(message: String)
     case contentSafetyBlock(engine: String)
     case responseTruncated(service: String, tokenLimit: Int, reasoningTokens: Int?)
+    case unusableModelResponse(service: String, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -40,6 +41,8 @@ enum SummarizationError: Error, LocalizedError {
             return message
         case .contentSafetyBlock(let engine):
             return "\(engine) blocked this content due to safety guardrails. Please try a different AI engine."
+        case .unusableModelResponse(let service, let reason):
+            return "\(service) returned an unusable response (\(reason)). Lower reasoning effort, choose another model, or shorten the transcript."
         case .responseTruncated(let service, let tokenLimit, let reasoningTokens):
             if let reasoningTokens, reasoningTokens > 0 {
                 return "\(service) hit its \(tokenLimit)-token output limit before finishing. "
@@ -77,9 +80,12 @@ enum SummarizationError: Error, LocalizedError {
             return "This transcript triggered safety filters on this AI engine. Try a different AI engine in Settings (e.g., Mistral, Gemini, or a compatible API)."
         case .responseTruncated:
             return "Increase Max Tokens for this engine in Settings, choose a model with a larger output limit, or shorten the transcript."
+        case .unusableModelResponse:
+            return "Choose a lower reasoning effort, another model, or shorten the transcript."
         }
     }
 }
+
 
 /// Re-throws cancellation and output-limit errors that fallback paths must not hide.
 func rethrowTerminalSummarizationError(_ error: Error) throws {

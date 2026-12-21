@@ -52,6 +52,11 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         if profile(modelName: modelName, engine: engine, baseURL: baseURL).support != .unsupported {
             return true
         }
+        if engine == .openAICompatible,
+           let override = compatibleEffortOverride(modelName: modelName, baseURL: baseURL),
+           override != "auto", override != "provider-default" {
+            return true
+        }
 
         let model = normalized(modelName)
         return reasoningNameMarkers.contains { model.contains($0) }
@@ -151,8 +156,46 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         level: SummaryThinkingLevel = .current
     ) -> SummaryThinkingRequestOptions {
         let profile = profile(modelName: modelName, engine: engine, baseURL: baseURL)
+        if engine == .openAICompatible,
+           let override = compatibleEffortOverride(modelName: modelName, baseURL: baseURL),
+           override != "auto" {
+            let effort: String? = override == "provider-default" ? nil : override
+            return SummaryThinkingRequestOptions(
+                reasoningEffort: effort,
+                enableThinking: nil,
+                thinkingBudget: nil,
+                thinkingLevel: nil,
+                chatTemplateKwargs: nil,
+                ollamaThinkLevel: nil
+            )
+        }
         guard case .controllable(let transport) = profile.support else {
             return .none
+        }
+
+        // Compatible Mistral aliases need explicit low or minimal effort to
+        // prevent reasoning from consuming the full answer cap.
+        if case .mistralReasoningEffort = transport,
+           isCompatibleMistralLowDefault(normalized(modelName)) {
+            return SummaryThinkingRequestOptions(
+                reasoningEffort: "low",
+                enableThinking: nil,
+                thinkingBudget: nil,
+                thinkingLevel: nil,
+                chatTemplateKwargs: nil,
+                ollamaThinkLevel: nil
+            )
+        }
+        if case .mistralReasoningEffort = transport,
+           isInklingMini(normalized(modelName)) {
+            return SummaryThinkingRequestOptions(
+                reasoningEffort: "minimal",
+                enableThinking: nil,
+                thinkingBudget: nil,
+                thinkingLevel: nil,
+                chatTemplateKwargs: nil,
+                ollamaThinkLevel: nil
+            )
         }
 
         // llama.cpp and vLLM default Qwen3 hybrids to thinking ON and ignore
@@ -233,6 +276,16 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
             // context, not through a network request field.
             return .none
         }
+    }
+
+    static func compatibleEffortOverrideKey(modelName: String, baseURL: String?) -> String {
+        let endpoint = (baseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let model = normalized(modelName)
+        return "openAICompatibleThinkingOverride.\(endpoint)|\(model)"
+    }
+
+    static func compatibleEffortOverride(modelName: String, baseURL: String?) -> String? {
+        UserDefaults.standard.string(forKey: compatibleEffortOverrideKey(modelName: modelName, baseURL: baseURL))
     }
 
     static func currentEngine() -> AIEngineType {
@@ -391,6 +444,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     private static func normalized(_ modelName: String) -> String {
         modelName.lowercased()
             .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -412,10 +466,23 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     }
 
     private static func isMistralAdjustable(_ model: String) -> Bool {
-        model.contains("mistral-small-2603")
+        isCompatibleMistralLowDefault(model)
+            || isInklingMini(model)
+            || model.contains("mistral-small-2603")
             || model.contains("mistral-small-latest")
             || model.contains("mistral-medium-3-5")
             || model.contains("mistral-medium-latest")
+    }
+
+    private static func isCompatibleMistralLowDefault(_ model: String) -> Bool {
+        model.contains("mistral-5-nano")
+            || model.contains("mistral-5-0-nano")
+            || model.contains("nemo-chonk-nano")
+            || model.contains("nemochonk-nano")
+    }
+
+    private static func isInklingMini(_ model: String) -> Bool {
+        model.contains("inkling-2-mini") || model.contains("inkling2-mini")
     }
 
     private static func isOpenAIReasoningModel(_ model: String) -> Bool {
