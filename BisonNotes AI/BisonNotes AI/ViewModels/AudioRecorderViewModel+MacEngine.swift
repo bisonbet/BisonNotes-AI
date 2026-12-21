@@ -837,11 +837,27 @@ extension AudioRecorderViewModel {
 	) async throws {
 		let fileManager = FileManager.default
 		let systemAsset = AVURLAsset(url: systemAudioURL)
+		let processedMicrophoneURLs: [URL]
+		do {
+			processedMicrophoneURLs = try await MacMeetingEchoProcessor.suppressMeetingEchoInScratchFiles(
+				microphoneScratchURLs,
+				referenceURL: systemAudioURL,
+				micStartOffset: macMicrophoneStartOffset
+			)
+		} catch {
+			AppLog.shared.recording("Offline echo suppression was skipped: \(error.localizedDescription)")
+			processedMicrophoneURLs = microphoneScratchURLs
+		}
+		defer {
+			for url in processedMicrophoneURLs where !microphoneScratchURLs.contains(url) {
+				try? fileManager.removeItem(at: url)
+			}
+		}
 		let microphoneStartTime = MacAudioMixTiming.microphoneStartTime(
 			for: macMicrophoneStartOffset
 		)
 		let (composition, microphoneEndTime) = try await makeRecoveredMicrophoneComposition(
-			from: microphoneScratchURLs,
+			from: processedMicrophoneURLs,
 			insertingAt: microphoneStartTime
 		)
 		guard microphoneEndTime.isValid,
@@ -956,6 +972,7 @@ extension AudioRecorderViewModel {
 			mixParameters.append(parameter)
 		}
 	}
+
 }
 
 #endif
