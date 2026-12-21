@@ -835,6 +835,27 @@ struct AISettingsView: View {
         for support: SummaryThinkingSupport,
         modelName: String
     ) -> some View {
+        let engine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? ""
+        if engine == "OpenAI API Compatible" {
+            let model = UserDefaults.standard.string(forKey: "openAICompatibleModel") ?? ""
+            let baseURL = UserDefaults.standard.string(forKey: "openAICompatibleBaseURL") ?? ""
+            let capabilities = CompatibleCapabilities.resolve(model: model, baseURL: baseURL)
+            if capabilities.reasoning {
+                Label(
+                    capabilities.effort.map { "\(modelName) will use \($0) reasoning." }
+                        ?? "Reasoning is supported by the selected compatible model.",
+                    systemImage: "checkmark.circle"
+                )
+            } else {
+                capabilitySupportMessage(support, modelName: modelName)
+            }
+        } else {
+            capabilitySupportMessage(support, modelName: modelName)
+        }
+    }
+
+    @ViewBuilder
+    private func capabilitySupportMessage(_ support: SummaryThinkingSupport, modelName: String) -> some View {
         switch support {
         case .unsupported:
             Label(

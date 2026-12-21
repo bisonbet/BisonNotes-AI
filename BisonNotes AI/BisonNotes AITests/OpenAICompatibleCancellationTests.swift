@@ -71,7 +71,8 @@ final class OpenAICompatibleCancellationTests: XCTestCase {
                 apiKey: "test-key", modelID: "test-model", baseURL: "https://example.test/v1",
                 temperature: 0.1, maxTokens: 128, timeout: 30, dynamicModelId: nil
             ),
-            sessionConfiguration: configuration
+            sessionConfiguration: configuration,
+            discoveryEnabled: false
         )
     }
 }

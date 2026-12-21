@@ -47,15 +47,25 @@ enum CompatibleResponseGuard {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    static func transcriptChunks(_ text: String, model: String, baseURL: String?) throws -> [String] {
-        guard SummaryThinkingModelCatalog.emitsReasoningTokens(
+    static func transcriptChunks(
+        _ text: String,
+        model: String,
+        baseURL: String?,
+        discoveredContextLimit: Int? = nil
+    ) throws -> [String] {
+        let profile = CompatibleCapabilities.resolve(model: model, baseURL: baseURL ?? "")
+        let contextLimit = discoveredContextLimit ?? profile.contextLimit
+        let inputLimit = contextLimit.map { max(1_000, $0 - 2_048) } ?? 16_000
+        let boundedInputLimit = profile.reasoning ? min(16_000, inputLimit) : inputLimit
+        let shouldChunk = contextLimit != nil || profile.reasoning || SummaryThinkingModelCatalog.emitsReasoningTokens(
             modelName: model,
             engine: .openAICompatible,
             baseURL: baseURL
-        ), TokenManager.needsChunking(text, maxTokens: 16_000) else { return [text] }
+        )
+        guard shouldChunk, TokenManager.needsChunking(text, maxTokens: boundedInputLimit) else { return [text] }
 
-        var chunks = TokenManager.chunkText(text, maxTokens: 16_000)
-        chunks = chunks.flatMap(splitOversizedChunk)
+        var chunks = TokenManager.chunkText(text, maxTokens: boundedInputLimit)
+        chunks = chunks.flatMap { splitOversizedChunk($0, limit: boundedInputLimit) }
         guard chunks.count <= 64 else {
             throw SummarizationError.unusableModelResponse(
                 service: "Compatible API (\(model))",
@@ -65,15 +75,15 @@ enum CompatibleResponseGuard {
         return chunks
     }
 
-    static func splitOversizedChunk(_ chunk: String) -> [String] {
-        guard TokenManager.getTokenCount(chunk) > 16_000 else { return [chunk] }
+    static func splitOversizedChunk(_ chunk: String, limit: Int = 16_000) -> [String] {
+        guard TokenManager.getTokenCount(chunk) > limit else { return [chunk] }
         var output: [String] = []
         var current = ""
         var currentTokens = 0
         for word in chunk.split(whereSeparator: \.isWhitespace) {
             let piece = String(word)
             let pieceTokens = TokenManager.getTokenCount(piece)
-            if pieceTokens > 12_000 {
+            if pieceTokens > max(1, limit * 3 / 4) {
                 if !current.isEmpty {
                     output.append(current)
                     current = ""
@@ -94,7 +104,7 @@ enum CompatibleResponseGuard {
                 continue
             }
             let addedTokens = pieceTokens + (current.isEmpty ? 0 : 1)
-            if currentTokens + addedTokens > 16_000, !current.isEmpty {
+            if currentTokens + addedTokens > limit, !current.isEmpty {
                 output.append(current)
                 current = piece
                 currentTokens = pieceTokens

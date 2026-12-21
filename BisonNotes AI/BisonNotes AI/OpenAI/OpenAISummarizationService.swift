@@ -15,14 +15,20 @@ actor OpenAICompatibleService {
 
     private let config: OpenAICompatibleConfig
     private let session: URLSession
+    private let discoveryEnabled: Bool
 
     // Cache the message format to avoid repeated UserDefaults reads and ensure consistency
     private let cachedMessageFormat: MessageContentFormat
 
     // MARK: - Initialization
 
-    init(config: OpenAICompatibleConfig, sessionConfiguration: URLSessionConfiguration = .default) {
+    init(
+        config: OpenAICompatibleConfig,
+        sessionConfiguration: URLSessionConfiguration = .default,
+        discoveryEnabled: Bool = true
+    ) {
         self.config = config
+        self.discoveryEnabled = discoveryEnabled
 
         let sessionConfig = sessionConfiguration
         sessionConfig.timeoutIntervalForRequest = config.timeout
@@ -39,6 +45,7 @@ actor OpenAICompatibleService {
     // MARK: - Public Methods
 
     func generateSummary(from text: String, contentType: ContentType) async throws -> String {
+        try await refreshCapabilitiesIfNeeded()
         let comedyMode = SummaryPromptComposer.current.effectiveComedyMode
         let systemPrompt = ChatCompletionPromptGenerator.createSystemPrompt(for: .summary, contentType: contentType)
         let userPrompt = ChatCompletionPromptGenerator.createUserPrompt(for: .summary, text: text)
@@ -53,11 +60,13 @@ actor OpenAICompatibleService {
             model: config.effectiveModelId,
             messages: messages,
             temperature: effectiveTemperature(config.temperature, comedyMode: comedyMode),
-            maxCompletionTokens: completionTokenBudget,
-            reasoningEffort: reasoningEffort(),
-            enableThinking: thinkingOptions.enableThinking,
-            thinkingBudget: thinkingOptions.thinkingBudget,
-            chatTemplateKwargs: thinkingOptions.chatTemplateKwargs
+            maxCompletionTokens: try contextBudget(
+                systemPrompt: systemPrompt, userPrompt: userPrompt, requested: completionTokenBudget
+            ),
+            reasoningEffort: requestReasoningEffort,
+            enableThinking: requestThinkingOptions.enableThinking,
+            thinkingBudget: requestThinkingOptions.thinkingBudget,
+            chatTemplateKwargs: requestThinkingOptions.chatTemplateKwargs
         )
 
         let completion = try await requestCompletion(request)
@@ -67,12 +76,13 @@ actor OpenAICompatibleService {
             choice.message.content,
             model: config.effectiveModelId,
             finishReason: choice.finishReason,
-            requestedBudget: completionTokenBudget,
+            requestedBudget: request.maxCompletionTokens,
             usage: completion.usage
         )
     }
 
     func extractTasks(from text: String) async throws -> [TaskItem] {
+        try await refreshCapabilitiesIfNeeded()
         let systemPrompt = ChatCompletionPromptGenerator.createSystemPrompt(for: .tasks, contentType: .general)
         let userPrompt = ChatCompletionPromptGenerator.createUserPrompt(for: .tasks, text: text)
 
@@ -86,7 +96,9 @@ actor OpenAICompatibleService {
             model: config.effectiveModelId,
             messages: messages,
             temperature: effectiveTemperature(0.1),
-            maxCompletionTokens: metadataTokenBudget,
+            maxCompletionTokens: try contextBudget(
+                systemPrompt: systemPrompt, userPrompt: userPrompt, requested: metadataTokenBudget
+            ),
             reasoningEffort: nil,
             enableThinking: nil,
             thinkingBudget: nil,
@@ -98,13 +110,14 @@ actor OpenAICompatibleService {
             completion.choice.message.content,
             model: config.effectiveModelId,
             finishReason: completion.choice.finishReason,
-            requestedBudget: metadataTokenBudget,
+            requestedBudget: request.maxCompletionTokens,
             usage: completion.usage
         )
         return try ChatCompletionResponseParser.parseTasksFromJSON(content)
     }
 
     func extractReminders(from text: String) async throws -> [ReminderItem] {
+        try await refreshCapabilitiesIfNeeded()
         let systemPrompt = ChatCompletionPromptGenerator.createSystemPrompt(for: .reminders, contentType: .general)
         let userPrompt = ChatCompletionPromptGenerator.createUserPrompt(for: .reminders, text: text)
 
@@ -118,7 +131,9 @@ actor OpenAICompatibleService {
             model: config.effectiveModelId,
             messages: messages,
             temperature: effectiveTemperature(0.1),
-            maxCompletionTokens: metadataTokenBudget,
+            maxCompletionTokens: try contextBudget(
+                systemPrompt: systemPrompt, userPrompt: userPrompt, requested: metadataTokenBudget
+            ),
             reasoningEffort: nil,
             enableThinking: nil,
             thinkingBudget: nil,
@@ -130,7 +145,7 @@ actor OpenAICompatibleService {
             completion.choice.message.content,
             model: config.effectiveModelId,
             finishReason: completion.choice.finishReason,
-            requestedBudget: metadataTokenBudget,
+            requestedBudget: request.maxCompletionTokens,
             usage: completion.usage
         )
         return try ChatCompletionResponseParser.parseRemindersFromJSON(content)
@@ -220,6 +235,9 @@ actor OpenAICompatibleService {
         do {
             let modelsResponse = try JSONDecoder().decode(CompatibleModelsResponse.self, from: data)
             let modelIds = modelsResponse.data.map { $0.id }.sorted()
+            CompatibleCapabilities.ingest(data, baseURL: normalizedBaseURL)
+            try await Self.enrichLiteLLM(models: (data, httpResponse), baseURL: normalizedBaseURL,
+                                         apiKey: apiKey, session: session, preferredModel: nil)
 
             AppLog.shared.networking("Fetched \(modelIds.count) models from compatible API", level: .debug)
 
@@ -253,7 +271,7 @@ actor OpenAICompatibleService {
 
     /// Check if the current model is a reasoning model.
     private func isReasoningModel() -> Bool {
-        Self.isReasoningModel(config.effectiveModelId)
+        capabilityProfile.reasoning
     }
 
     /// Returns a temperature value appropriate for the current model. Comedy
@@ -271,17 +289,10 @@ actor OpenAICompatibleService {
             return max(temperature, 0.6)
         }
     }
+}
 
-    /// Returns reasoning effort for reasoning models, nil for others.
-    /// Values: "low" (faster, fewer tokens), "medium" (balanced), "high" (more thorough)
-    private func reasoningEffort() -> String? {
-        return thinkingOptions.reasoningEffort
-    }
-
-    /// Translates the shared summary preference into the request contract for
-    /// the selected compatible model family. `.none` explicitly disables thinking
-    /// for self-hosted Qwen hybrids and otherwise preserves provider defaults.
-    private var thinkingOptions: SummaryThinkingRequestOptions {
+private extension OpenAICompatibleService {
+    var thinkingOptions: SummaryThinkingRequestOptions {
         SummaryThinkingModelCatalog.requestOptions(
             modelName: config.effectiveModelId,
             engine: .openAICompatible,
@@ -289,32 +300,147 @@ actor OpenAICompatibleService {
         )
     }
 
+    var requestThinkingOptions: SummaryThinkingRequestOptions {
+        guard capabilityProfile.useCatalogOptions else {
+            return .none
+        }
+        return thinkingOptions
+    }
+
+    var requestReasoningEffort: String? {
+        guard capabilityProfile.reasoning else { return nil }
+        return capabilityProfile.effort
+    }
+
+    var capabilityProfile: CompatibleCapabilityProfile {
+        CompatibleCapabilities.resolve(model: config.effectiveModelId, baseURL: config.baseURL)
+    }
+
+    func refreshCapabilitiesIfNeeded() async throws {
+        guard discoveryEnabled,
+              CompatibleCapabilities.needsRefresh(model: config.effectiveModelId, baseURL: config.baseURL) else {
+            return
+        }
+        try Task.checkCancellation()
+        let baseURL = Self.normalizedBaseURL(config.baseURL)
+        guard !config.apiKey.isEmpty,
+              EndpointSecurityPolicy.validationMessage(for: baseURL) == nil,
+              let url = URL(string: "\(baseURL)/models") else {
+            CompatibleCapabilities.markChecked(model: config.effectiveModelId, baseURL: baseURL)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = min(config.timeout, 3)
+        do {
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            if (response as? HTTPURLResponse)?.statusCode == 200 {
+                CompatibleCapabilities.ingest(data, baseURL: baseURL, preferredModel: config.effectiveModelId)
+                try await Self.enrichLiteLLM(models: (data, response), baseURL: baseURL,
+                                             apiKey: config.apiKey, session: session,
+                                             preferredModel: config.effectiveModelId)
+            }
+            CompatibleCapabilities.markChecked(model: config.effectiveModelId, baseURL: baseURL)
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            CompatibleCapabilities.markChecked(model: config.effectiveModelId, baseURL: baseURL)
+        }
+    }
+
+    static func liteLLMInfoURL(_ base: String) -> URL? {
+        guard var components = URLComponents(string: base), let scheme = components.scheme,
+              let host = components.host else { return nil }
+        if components.path.hasSuffix("/v1") { components.path.removeLast(3) }
+        if !components.path.hasSuffix("/") { components.path += "/" }
+        components.path += "model_group/info"
+        guard let url = components.url, url.scheme == scheme, url.host == host else { return nil }
+        return url
+    }
+
+    static func enrichLiteLLM(
+        models: (data: Data, response: URLResponse),
+        baseURL: String,
+        apiKey: String,
+        session: URLSession,
+        preferredModel: String?
+    ) async throws {
+        let headers = (models.response as? HTTPURLResponse)?.allHeaderFields.keys.contains {
+            String(describing: $0).lowercased().hasPrefix("x-litellm-")
+        } == true
+        guard headers || isLiteLLM(data: models.data, baseURL: baseURL),
+              let infoURL = liteLLMInfoURL(baseURL) else { return }
+        var request = URLRequest(url: infoURL)
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 3
+        do {
+            let (info, result) = try await session.data(for: request, delegate: EndpointRedirectGuard.shared)
+            try Task.checkCancellation()
+            if (result as? HTTPURLResponse)?.statusCode == 200 {
+                CompatibleCapabilities.ingest(info, baseURL: baseURL, preferredModel: preferredModel)
+            }
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+        }
+    }
+
+    static func isLiteLLM(data: Data, baseURL: String) -> Bool {
+        if URL(string: baseURL)?.host?.lowercased().contains("litellm") == true { return true }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = root["data"] as? [[String: Any]] else { return false }
+        return models.contains { String(describing: $0["owned_by"] ?? "").lowercased().contains("litellm") }
+    }
+
     /// Answer budget for metadata-only calls. Extraction needs far less room
     /// than a summary, but a reasoning model still thinks before answering.
-    private static let metadataAnswerTokens = 1_024
+    static let metadataAnswerTokens = 1_024
 
     /// The output budget to request for a summary. The user's Max Tokens setting
     /// sizes the answer; reasoning models get headroom on top of it because
     /// `max_completion_tokens` covers the thinking pass as well.
-    private var completionTokenBudget: Int {
-        SummaryThinkingModelCatalog.completionTokenBudget(
-            configured: config.maxTokens,
-            modelName: config.effectiveModelId,
-            engine: .openAICompatible,
-            baseURL: config.baseURL
-        )
+    var completionTokenBudget: Int {
+        return outputBudget(configured: config.maxTokens, profile: capabilityProfile)
     }
 
-    private var metadataTokenBudget: Int {
-        SummaryThinkingModelCatalog.completionTokenBudget(
-            configured: Self.metadataAnswerTokens,
-            modelName: config.effectiveModelId,
-            engine: .openAICompatible,
-            baseURL: config.baseURL
-        )
+    var metadataTokenBudget: Int {
+        return outputBudget(configured: Self.metadataAnswerTokens, profile: capabilityProfile)
     }
 
-    /// Sends one request and reports provider truncation as a typed terminal error.
+    func outputBudget(configured: Int, profile: CompatibleCapabilityProfile) -> Int {
+        guard profile.reasoning else { return boundedBudget(configured) }
+        let headroom = profile.useCatalogOptions
+            ? (thinkingOptions.thinkingBudget.map { $0 + 512 } ?? SummaryThinkingModelCatalog.reasoningTokenHeadroom)
+            : SummaryThinkingModelCatalog.reasoningTokenHeadroom
+        return boundedBudget(min(configured + headroom, SummaryThinkingModelCatalog.maximumCompletionTokenBudget))
+    }
+
+    func boundedBudget(_ budget: Int) -> Int {
+        guard let limit = capabilityProfile.outputLimit else { return budget }
+        return max(1, min(budget, limit))
+    }
+
+    func contextBudget(systemPrompt: String, userPrompt: String, requested: Int) throws -> Int {
+        guard let context = capabilityProfile.contextLimit else { return requested }
+        let inputTokens = TokenManager.getTokenCount(systemPrompt) + TokenManager.getTokenCount(userPrompt) + 512
+        let availableOutput = context - inputTokens
+        guard availableOutput > 0 else {
+            throw SummarizationError.unusableModelResponse(
+                service: "Compatible API (\(config.effectiveModelId))",
+                reason: "the prompt exceeds the provider context limit; split the transcript and retry"
+            )
+        }
+        return min(requested, availableOutput)
+    }
+
+}
+
+/// Sends one request and reports provider truncation as a typed terminal error.
+extension OpenAICompatibleService {
     private func requestCompletion(_ request: ChatCompletionRequest) async throws -> (choice: Choice, usage: Usage?) {
         let attemptedBudget = request.maxCompletionTokens ?? config.maxTokens
         let response = try await makeAPICall(request: request)
@@ -348,6 +474,13 @@ actor OpenAICompatibleService {
         return structuredSignals.contains(normalizedCode)
             || structuredSignals.contains(normalizedType)
             || messageSignals.contains { normalizedMessage.contains($0) }
+    }
+
+    private static func isUnsupportedEffortError(_ message: String) -> Bool {
+        let value = message.lowercased()
+        return value.contains("reasoning_effort") && ["unsupported", "not supported", "invalid", "unknown"].contains {
+            value.contains($0)
+        }
     }
 
     private func firstChoice(of response: ChatCompletionResponse) throws -> Choice {
@@ -410,7 +543,16 @@ actor OpenAICompatibleService {
                 // Try to parse error response
                 if let errorResponse = try? JSONDecoder().decode(CompatibleAPIErrorResponse.self, from: data) {
                     let message = errorResponse.error.message
-                    if Self.isOutputLimitError(message, code: errorResponse.error.code, type: errorResponse.error.type) {
+                    if request.reasoningEffort != nil && Self.isUnsupportedEffortError(message) {
+                        CompatibleCapabilities.rejectEffort(model: config.effectiveModelId, baseURL: normalizedBaseURL)
+                        throw SummarizationError.unusableModelResponse(
+                            service: "Compatible API (\(config.effectiveModelId))",
+                            reason: "the provider rejected the requested reasoning effort"
+                        )
+                    }
+                    if Self.isOutputLimitError(
+                        message, code: errorResponse.error.code, type: errorResponse.error.type
+                    ) {
                         CompatibleResponseGuard.logFailure(
                             model: config.effectiveModelId,
                             finishReason: "http_\(httpResponse.statusCode)",
@@ -435,6 +577,14 @@ actor OpenAICompatibleService {
             // Pass the expected message format through userInfo for proper ChatMessage decoding
             decoder.userInfo[ChatMessage.formatKey] = cachedMessageFormat
             let apiResponse = try decoder.decode(ChatCompletionResponse.self, from: data)
+            if apiResponse.usage?.reasoningTokens != nil || request.reasoningEffort != nil {
+                CompatibleCapabilities.observe(
+                    model: config.effectiveModelId,
+                    baseURL: normalizedBaseURL,
+                    reasoningTokens: apiResponse.usage?.reasoningTokens,
+                    effort: request.reasoningEffort
+                )
+            }
 
             let tokenCount = apiResponse.usage?.totalTokens ?? 0
             AppLog.shared.networking("Compatible API success - Model: \(apiResponse.model), Tokens: \(tokenCount), response: \(apiResponse.choices.first?.message.content.count ?? 0) chars", level: .debug)
@@ -456,10 +606,12 @@ actor OpenAICompatibleService {
 
 extension OpenAICompatibleService {
     func processComplete(text: String) async throws -> SummarizationResult {
+        try await refreshCapabilitiesIfNeeded()
         let chunks = try CompatibleResponseGuard.transcriptChunks(
             text,
             model: config.effectiveModelId,
-            baseURL: config.baseURL
+            baseURL: config.baseURL,
+            discoveredContextLimit: capabilityProfile.contextLimit
         )
         guard chunks.count > 1 else { return try await processCompleteSingle(text: text) }
 
@@ -491,11 +643,15 @@ extension OpenAICompatibleService {
         for _ in 0..<4 {
             try Task.checkCancellation()
             let joined = level.joined(separator: "\n\n")
-            if TokenManager.getTokenCount(joined) <= 12_000 {
+            let availableTokens = capabilityProfile.contextLimit.map {
+            max(1_000, $0 - completionTokenBudget - 1_024)
+        }
+        let synthesisLimit = min(12_000, availableTokens ?? 12_000)
+            if TokenManager.getTokenCount(joined) <= synthesisLimit {
                 return try await generateSummary(from: joined, contentType: contentType)
             }
-            let groups = TokenManager.chunkText(joined, maxTokens: 12_000)
-                .flatMap(CompatibleResponseGuard.splitOversizedChunk)
+            let groups = TokenManager.chunkText(joined, maxTokens: synthesisLimit)
+                .flatMap { CompatibleResponseGuard.splitOversizedChunk($0, limit: synthesisLimit) }
             guard groups.count < level.count else { break }
             var reduced: [String] = []
             for group in groups {
@@ -540,12 +696,14 @@ extension OpenAICompatibleService {
             model: config.effectiveModelId,
             messages: messages,
             temperature: completionTemperature,
-            maxCompletionTokens: completionTokenBudget,
+            maxCompletionTokens: try contextBudget(
+                systemPrompt: systemPrompt, userPrompt: userPrompt, requested: completionTokenBudget
+            ),
             responseFormat: nil,
-            reasoningEffort: reasoningEffort(),
-            enableThinking: thinkingOptions.enableThinking,
-            thinkingBudget: thinkingOptions.thinkingBudget,
-            chatTemplateKwargs: thinkingOptions.chatTemplateKwargs
+            reasoningEffort: requestReasoningEffort,
+            enableThinking: requestThinkingOptions.enableThinking,
+            thinkingBudget: requestThinkingOptions.thinkingBudget,
+            chatTemplateKwargs: requestThinkingOptions.chatTemplateKwargs
         )
 
         AppLog.shared.networking("Provider: \(config.baseURL), format: \(cachedMessageFormat.displayName), response_format: none", level: .debug)
@@ -559,7 +717,7 @@ extension OpenAICompatibleService {
             choice.message.content,
             model: config.effectiveModelId,
             finishReason: choice.finishReason,
-            requestedBudget: completionTokenBudget,
+            requestedBudget: request.maxCompletionTokens,
             usage: completion.usage
         )
         let result = try ChatCompletionResponseParser.parseCompleteResponseFromJSON(cleanedContent)
@@ -567,7 +725,7 @@ extension OpenAICompatibleService {
             result.summary,
             model: config.effectiveModelId,
             finishReason: choice.finishReason,
-            requestedBudget: completionTokenBudget,
+            requestedBudget: request.maxCompletionTokens,
             usage: completion.usage
         )
         return SummarizationResult(

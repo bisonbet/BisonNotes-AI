@@ -32,6 +32,7 @@ struct OpenAICompatibleSettingsView: View {
     @State private var modelFetchError = ""
     @State private var useDynamicModels = false
     @State private var manualReasoningEffort = "auto"
+    @State private var capabilityProfile: CompatibleCapabilityProfile?
 
     @Environment(\.dismiss) private var dismiss
 
@@ -63,6 +64,7 @@ struct OpenAICompatibleSettingsView: View {
         let apiKey = apiKey
         let baseURL = baseURL
         let allowInsecurePublicEndpoints = allowInsecurePublicEndpoints
+        let modelAtStart = selectedModel
 
         Task { @MainActor in
             do {
@@ -72,10 +74,17 @@ struct OpenAICompatibleSettingsView: View {
                     allowInsecurePublicEndpoints: allowInsecurePublicEndpoints
                 )
 
+                guard self.baseURL == baseURL, self.apiKey == apiKey,
+                      self.allowInsecurePublicEndpoints == allowInsecurePublicEndpoints else {
+                    isLoadingModels = false
+                    return
+                }
+
                 availableModelIds = modelIds
-                if !modelIds.isEmpty && selectedModel.isEmpty {
+                if !modelIds.isEmpty && modelAtStart.isEmpty && selectedModel.isEmpty {
                     selectedModel = modelIds.first!
                 }
+                refreshCapabilities()
 
                 isLoadingModels = false
 
@@ -116,6 +125,7 @@ struct OpenAICompatibleSettingsView: View {
                 ? "Connection successful! API key is valid and model is accessible."
                 : "Connection failed. Please check your API key and configuration."
             isConnectionSuccessful = success
+            refreshCapabilities()
             showingConnectionResult = true
             isTestingConnection = false
         }
@@ -135,6 +145,7 @@ struct OpenAICompatibleSettingsView: View {
         manualFormatOverride = false
         manualFormat = "string"
         manualReasoningEffort = "auto"
+        capabilityProfile = nil
     }
 
     var body: some View {
@@ -179,6 +190,7 @@ struct OpenAICompatibleSettingsView: View {
             }
             .onAppear {
                 loadManualReasoningEffort()
+                refreshCapabilities()
                 // Auto-enable when this is the selected engine
                 let selectedEngine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? ""
                 if selectedEngine == "OpenAI API Compatible" && !enableOpenAICompatible {
@@ -190,17 +202,12 @@ struct OpenAICompatibleSettingsView: View {
             .onChange(of: apiKey) {
                 onConfigurationChanged?()
             }
-            .onChange(of: selectedModel) {
-                onConfigurationChanged?()
-            }
-            .onChange(of: baseURL) {
-                onConfigurationChanged?()
-            }
             .onChange(of: temperature) {
                 onConfigurationChanged?()
             }
             .onChange(of: maxTokens) {
                 onConfigurationChanged?()
+                refreshCapabilities()
             }
             .onChange(of: enableOpenAICompatible) {
                 onConfigurationChanged?()
@@ -215,6 +222,20 @@ struct OpenAICompatibleSettingsView: View {
                 onConfigurationChanged?()
             }
 #endif
+            .onChange(of: selectedModel) {
+                refreshCapabilities()
+                loadManualReasoningEffort()
+                onConfigurationChanged?()
+            }
+            .onChange(of: baseURL) {
+                refreshCapabilities()
+                loadManualReasoningEffort()
+                onConfigurationChanged?()
+            }
+            .onChange(of: manualReasoningEffort) {
+                refreshCapabilities()
+                onConfigurationChanged?()
+            }
         }
     }
 
@@ -477,6 +498,7 @@ struct OpenAICompatibleSettingsView: View {
 
     private var generationParametersSection: some View {
         Section {
+            capabilitySummary
             temperatureControl
             maxTokensControl
             if supportsManualReasoningOverride {
@@ -487,6 +509,42 @@ struct OpenAICompatibleSettingsView: View {
         } footer: {
             Text("Fine-tune the AI's behavior. Lower temperature for consistent results, higher for more creative summaries.")
         }
+    }
+
+    @ViewBuilder
+    private var capabilitySummary: some View {
+        let profile = capabilityProfile ?? CompatibleCapabilities.resolve(model: selectedModel, baseURL: baseURL)
+        if selectedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            EmptyView()
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Effective Model Capabilities")
+                    .font(.subheadline.weight(.medium))
+                capabilityRow("Source", value: profile.source)
+                capabilityRow("Reasoning", value: profile.reasoning ? "Supported" : "Not indicated")
+                capabilityRow("Effective effort", value: profile.effort?.capitalized ?? "Provider default")
+                capabilityRow("Context limit", value: tokenLimitLabel(profile.contextLimit))
+                capabilityRow("Output limit", value: tokenLimitLabel(profile.outputLimit))
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func tokenLimitLabel(_ limit: Int?) -> String {
+        limit.map { "\($0.formatted()) tokens" } ?? "Unknown"
+    }
+
+    private func capabilityRow(_ title: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).foregroundColor(.secondary)
+            Spacer()
+            Text(value).multilineTextAlignment(.trailing)
+        }
+        .font(.caption)
+    }
+
+    private func refreshCapabilities() {
+        capabilityProfile = CompatibleCapabilities.resolve(model: selectedModel, baseURL: baseURL)
     }
 
     private var supportsManualReasoningOverride: Bool {
@@ -509,17 +567,21 @@ struct OpenAICompatibleSettingsView: View {
         )) {
             Text("Auto").tag("auto")
             Text("Provider Default").tag("provider-default")
-            Text("Low").tag("low")
-            Text("High").tag("high")
-            let model = selectedModel.lowercased().replacingOccurrences(of: "_", with: "-")
-            if model.contains("inkling") {
-                Text("Off").tag("none")
-                Text("Minimal").tag("minimal")
-                Text("Medium").tag("medium")
+            ForEach(reasoningEffortOptions, id: \.self) { effort in
+                Text(effort.capitalized).tag(effort)
             }
         }
-        .onChange(of: selectedModel) { loadManualReasoningEffort() }
-        .onChange(of: baseURL) { loadManualReasoningEffort() }
+    }
+
+    private var reasoningEffortOptions: [String] {
+        let advertised = capabilityProfile?.supportedEfforts
+        let isInkling = selectedModel.lowercased().contains("inkling")
+        var options = advertised ?? (["low", "high"] + (isInkling ? ["none", "minimal", "medium"] : []))
+        if !options.contains(manualReasoningEffort), !["auto", "provider-default"].contains(manualReasoningEffort) {
+            options.append(manualReasoningEffort)
+        }
+        var seen = Set<String>()
+        return options.filter { seen.insert($0).inserted }
     }
 
     private func loadManualReasoningEffort() {
