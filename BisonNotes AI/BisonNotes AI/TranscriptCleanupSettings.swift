@@ -383,10 +383,15 @@ actor MLXModelResourceCoordinator {
         }
     }
 
-    func withExclusive<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+    func withExclusive<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         guard await acquire() else { throw CancellationError() }
         defer { release() }
         try Task.checkCancellation()
+        #if os(iOS)
+        let access = MLXSummaryJob.current?.access ?? MLXGPUAccess()
+        return try await access.protect(operation)
+        #else
         return try await operation()
+        #endif
     }
 }

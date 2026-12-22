@@ -341,9 +341,8 @@ struct SimpleSettingsView: View {
 
             DetailGroup(title: "Setup Process", tint: .bisonActionForeground) {
                 VStack(alignment: .leading, spacing: 8) {
-                    FeatureBullet(text: "Step 1: Download transcription model (150-520MB)")
-                    FeatureBullet(text: "Step 2: Download AI summary model (2-3GB)")
-                    FeatureBullet(text: "Total storage needed: ~3.5GB")
+                    FeatureBullet(text: "Download the transcription model (150–520 MB)")
+                    FeatureBullet(text: "Download a Bonsai 2 summary model (about 1.2–1.9 GB by default)")
                 }
             }
 

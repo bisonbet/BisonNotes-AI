@@ -1,7 +1,7 @@
 # BisonNotes AI features and usage
 
-This page covers how to use BisonNotes AI 3.0. For the illustrated guide, see the
-[full user guide](https://www.bisonnetworking.com/bisonnotes-ai/). For release-by-release changes, see
+This page covers how to use BisonNotes AI 3.1. For the illustrated guide, see the
+[full user guide](https://www.bisonnetworking.com/bisonnotes-ai-v3-1/). For release-by-release changes, see
 [release history](release-history.md).
 
 - [Recording](#recording)
@@ -19,7 +19,7 @@ This page covers how to use BisonNotes AI 3.0. For the illustrated guide, see th
 
 - **iPhone and iPad**: record with pause and resume. Recording continues in the
   background and survives calls and screen locks. After an interruption, the
-  completed segment is kept and recording recovers once.
+  completed segment is kept. A recording you paused stays paused.
 - **Apple Watch**: a single large button starts and stops recording, and mute
   pauses and resumes the same file. The watch records on its own and sends the
   finished file to the phone, even after going offline or relaunching.
@@ -28,7 +28,8 @@ This page covers how to use BisonNotes AI 3.0. For the illustrated guide, see th
   system audio through ScreenCaptureKit and mix it with your microphone. The app
   walks you through the Screen & System Audio Recording permission, including
   the required quit and reopen. If the microphone disconnects, the recording
-  falls back to another input and keeps the system-audio track.
+  falls back to another input and keeps the system-audio track. Before mixing,
+  it reduces delayed copies of system audio picked up by the microphone.
 - **Control Center**: start or stop a recording from the Controls widget
   (iOS 18+). Mac desktop widgets open the app and start a new recording.
 - **Live Transcription**: optional on-device speech-to-text while you record. The
@@ -117,13 +118,35 @@ Google Calendar.
 
 | Model | Size | Minimum RAM |
 | --- | --- | --- |
-| Ternary Bonsai 1.7B | ~470 MB | 4 GB |
-| Ternary Bonsai 4B (default) | ~1.1 GB | 6 GB |
-| Ternary Bonsai 8B | ~2.3 GB | 8 GB |
-| Ternary Bonsai 27B (Mac only) | ~8.5 GB | 16 GB |
+| Ternary Bonsai 2 2B | ~1.21 GB | 4 GB |
+| Ternary Bonsai 2 4B (default from 6 GB) | ~1.88 GB | 6 GB |
+| Ternary Bonsai 2 9B | ~3.48 GB | 8 GB |
+| Ternary Bonsai 2.5 27B (Mac only) | ~8.62 GB | 16 GB |
 
-Models download from Hugging Face over Wi-Fi by default; cellular downloads are
-optional. The context window is 16K tokens.
+Devices with 4 GB to under 6 GB start with 2B. The app uses an 8K or 16K
+context window, raised to at least 12K for Light thinking. Download a model
+from Hugging Face once to use it offline.
+
+On Macs with at least 24 GB of memory, select 27B and turn on **Use draft head**
+to download an additional 266 MB. This mode uses temperature zero and turns off
+thinking. Standard generation remains available if memory is low.
+
+Older Bonsai models remain available on devices where they are already installed.
+Support will end in a future update. Once deleted, they cannot be downloaded again.
+
+### Compatible API model limits
+
+Select a model and check **Effective Model Capabilities**. The context limit
+covers the prompt, transcript, and response together. The output limit caps
+the response, including reasoning when the provider counts it. Check the
+source to see whether values came from the provider or the built-in catalog.
+An unknown limit means the app has no confirmed value.
+
+If the model reaches its output limit, the app stops retrying. Try a shorter
+summary, turn off optional thinking, or choose a model with a larger output
+limit. For empty or repetitive replies, review the model and prompt before
+retrying. Cancelling a request cannot undo processing already performed by a
+provider.
 
 ### Mistral AI free tier
 
@@ -133,9 +156,36 @@ the [Mistral AI free setup guide](mistral-free-setup.md).
 
 ### Summary options
 
-- **Summary Detail**: Brief, Balanced, or Detailed.
-- **Thinking**: Off or Light, on models that support a thinking control. The
-  model's reasoning never appears in the summary.
+- **Summary Detail** controls the narrative. On Device AI aims for about 5% of
+  transcript words for Brief, 10% for Balanced, and 15% or more for Detailed.
+  These targets apply to personal and custom prompts too. Long recordings are
+  written in topic sections and joined in order to preserve supporting detail.
+  Sparse or repetitive material may yield shorter summaries.
+- **Processing Mode** in On Device AI settings controls how the transcript is read.
+  **Quick** uses large excerpts and aims for speed. **Sectioned** (iPhone and
+  iPad default) writes detailed sections with a small overlap. **Comprehensive**
+  (Mac default) builds running conversation notes and reviews long summaries for
+  contradictions and repetition. It takes longer and can warm the device.
+  Regenerate lets you override the mode for one recording.
+- Every mode checks tasks and reminders against transcript quotes and reviews
+  them for cancellations and duplicates. Review the results before adding them.
+- **Thinking** stays off for Quick and Sectioned. Comprehensive can use Light
+  for review on supported models while the device is cool and context allows.
+- **Background summaries** on supported iOS 26 or later devices can continue
+  when iOS grants GPU access for a manually started local summary. Keep BisonNotes
+  active if the system does not grant access. If access ends in the background,
+  reopen BisonNotes. The summary resumes automatically when the device is cool
+  using matching completed passes.
+  Automatic summaries and cooling restarts require the foreground.
+- **Local summary recovery** saves completed passes on this device. At serious
+  or critical temperature the job pauses. With BisonNotes active, work resumes at
+  nominal temperature or after more than 30 observed seconds at Fair. Time
+  suspended does not count. When notifications are enabled, BisonNotes asks
+  you to reopen the app if it detects cooling in the background, then announces
+  the restart. iOS may suspend monitoring while the app is in the background.
+  Open Background Processing to disable
+  **Resume automatically in foreground**, cancel, or retry manually. Changed inputs can require
+  recomputation. Cancelling or removing the job clears its saved progress.
 - **Comedy Mode**: an optional tone, such as snarky, for engines that use custom
   prompts.
 - **Attachments**: attach text, PDF, or other documents to a summary and
@@ -161,7 +211,8 @@ Notes, or up to five custom prompts.
   standard prompts.
 - Each summary remembers its prompt. **Regenerate** lets you pick a different
   one and always uses the prompt's current wording.
-- A custom prompt replaces Summary Detail and Comedy Mode.
+- A custom prompt replaces Comedy Mode. On Device AI keeps Summary Detail.
+  Other engines take their length guidance from the custom prompt.
 
 ### Transcript Cleanup
 

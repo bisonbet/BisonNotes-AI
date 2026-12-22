@@ -243,6 +243,7 @@ struct TranscriptCleanupCoordinator: Sendable {
     private static func warning(for error: Error) -> TranscriptCleanupWarning {
         if error is CancellationError { return .cancelled }
         if error is RunTimeLimitReached { return .timeLimitReached }
+        if error is MLXInterruption { return .resourceFailure }
         switch error as? TranscriptCleanupNormalizerError {
         case .cancelled: return .cancelled
         case .modelUnavailable: return .missingModel
@@ -265,7 +266,7 @@ struct TranscriptCleanupCoordinator: Sendable {
     /// Errors that end the whole run rather than one piece: cancellation, and
     /// a model or chat template that is unusable for every piece alike.
     private static func endsRun(_ error: Error) -> Bool {
-        if error is CancellationError || error is RunTimeLimitReached { return true }
+        if error is CancellationError || error is RunTimeLimitReached || error is MLXInterruption { return true }
         switch error as? TranscriptCleanupNormalizerError {
         case .cancelled, .modelUnavailable, .templateUnavailable: return true
         default: return false

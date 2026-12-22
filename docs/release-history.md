@@ -3,6 +3,28 @@
 Highlights by release. Current usage is in [features](features.md), and each
 release's complete user guide is in [user-guide](user-guide/README.md).
 
+## 3.1
+
+- **On-device models.** Bonsai 2 replaces the earlier 2B, 4B, and 9B downloads.
+  Mac also offers Bonsai 2.5 27B with optional drafting on Macs with at least
+  24 GB of memory. Installed legacy models remain selectable until support ends.
+- **Long recordings.** Choose Quick, Sectioned, or Comprehensive. Summary Detail
+  applies to custom local prompts. The app checks proposed tasks and reminders
+  against the transcript and filters empty entries.
+- **Local summary recovery.** Completed passes are saved on the device. When
+  background GPU access ends or the device gets too warm, a paused summary can
+  resume in the foreground. You can turn this off in Background Processing.
+- **Compatible API.** Settings show model capabilities and their source. The app
+  uses provider limits when available and falls back to its model catalog.
+  Empty, repetitive, or truncated responses get specific recovery guidance.
+  Reaching the output limit stops automatic retries.
+- **Recording.** On Mac, meeting capture reduces delayed copies of system audio
+  picked up by the microphone. On iPhone and iPad, interruption recovery respects
+  a manual pause and handles overlapping interruptions.
+- **Recovery and sync.** Cancelling a summary stops pending work before save.
+  Superseded recovery notices clear, restored recording locations sync after
+  saving, and logs omit sensitive details from post-save errors.
+
 ## 3.0
 
 - **Beta Features page**: a master switch plus one opt-in per feature, on its own

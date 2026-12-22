@@ -7,7 +7,7 @@
 //  On a Mac that had been running the app for a few months, `Library/Caches`
 //  reached 29 GB and had to be cleared by hand:
 //
-//    * 11 GB of Hugging Face blobs. `defaultHubApi` downloads through a
+//    * 11 GB of Hugging Face blobs. The Hub client downloads through a
 //      content-addressed blob cache and then *copies* the result into its
 //      `downloadBase`, so every MLX model is stored twice — and deleting a model
 //      in Settings only ever removed the copy, leaving the blobs forever. A 7.9 GB
@@ -119,7 +119,7 @@ enum CacheMaintenancePolicy {
         return false
     }
 
-    private static func isNonEmptyRegularFile(_ url: URL) -> Bool {
+    static func isNonEmptyRegularFile(_ url: URL) -> Bool {
         let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
     }
@@ -380,7 +380,7 @@ struct CacheMaintenanceSweep {
     }
 
     /// `Library/Caches/models/<namespace>/<name>`, the `downloadBase` that
-    /// `defaultHubApi` materializes models into and the only copy the app reads.
+    /// the Hub client materializes models into and the only copy the app reads.
     private var materializedModelsRoot: URL? {
         cachesRoot?.appendingPathComponent("models", isDirectory: true)
     }

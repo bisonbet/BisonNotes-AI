@@ -435,7 +435,8 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         modelName: String,
         normalizedModel model: String
     ) -> SummaryThinkingProfile {
-        if model.contains("ternary-bonsai-27b") || model.contains("qwen3.5") || model.contains("qwen3-5") {
+        if model.contains("ternary-bonsai-2-") || model.contains("ternary-bonsai-2.5-")
+            || model.contains("ternary-bonsai-27b") || model.contains("qwen3.5") || model.contains("qwen3-5") {
             return SummaryThinkingProfile(modelName: modelName, support: .controllable(.mlx))
         }
         return SummaryThinkingProfile(modelName: modelName, support: .unsupported)

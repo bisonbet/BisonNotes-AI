@@ -92,13 +92,6 @@ class SummaryManager: ObservableObject {
     private let taskExtractor = TaskExtractor()
     private let reminderExtractor = ReminderExtractor()
 
-    // MARK: - Background Task Management
-
-    /// Background task ID for keeping summarization alive when the app is backgrounded.
-    /// Cloud AI calls (Gemini, Mistral, and compatible APIs) use network requests that iOS will
-    /// terminate after ~30s without a background task.
-    private var summaryBackgroundTaskID: PlatformBackgroundTask.ID = .invalid
-
     // MARK: - Error Handling Integration
 
     private let errorHandler = ErrorHandler()
@@ -707,7 +700,8 @@ class SummaryManager: ObservableObject {
         recordingDate: Date,
         coordinator: AppDataCoordinator? = nil,
         engineName: String? = nil,
-        promptTemplate: SummaryPromptTemplate? = nil
+        promptTemplate: SummaryPromptTemplate? = nil,
+        queueOwnsBackgroundTask: Bool = false
     ) async throws -> EnhancedSummaryData {
         // Every prompt built below, in any engine, reads the composer resolved
         // here through SummaryPromptComposer.current, so a settings change
@@ -719,12 +713,23 @@ class SummaryManager: ObservableObject {
                 recordingName: recordingName,
                 recordingDate: recordingDate,
                 coordinator: coordinator,
-                engineName: engineName
+                engineName: engineName,
+                queueOwnsBackgroundTask: queueOwnsBackgroundTask
             )
         }
     }
 
-    private func generateEnhancedSummaryInTemplateScope(from text: String, for recordingURL: URL, recordingName: String, recordingDate: Date, coordinator: AppDataCoordinator?, engineName: String?) async throws -> EnhancedSummaryData {
+    private func propagateInterruption(_ error: Error) throws {
+        if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+            throw CancellationError()
+        }
+        if error is MLXInterruption { throw error }
+    }
+
+    private func generateEnhancedSummaryInTemplateScope(
+        from text: String, for recordingURL: URL, recordingName: String, recordingDate: Date,
+        coordinator: AppDataCoordinator?, engineName: String?, queueOwnsBackgroundTask: Bool
+    ) async throws -> EnhancedSummaryData {
         // Sync engine from settings before logging to avoid "No current engine set" warning
         syncCurrentEngineWithSettings()
         AppLog.shared.summarization("Starting enhanced summary generation using \(getCurrentEngineName())")
@@ -773,10 +778,8 @@ class SummaryManager: ObservableObject {
             throw validationError
         }
 
-        // Begin a background task so cloud AI calls (Gemini, Mistral, etc.)
-        // can complete even if the user backgrounds the app during summarization.
-        beginSummaryBackgroundTask()
-        defer { endSummaryBackgroundTask() }
+        let activity = queueOwnsBackgroundTask ? nil : StandaloneSummaryActivity()
+        defer { activity?.end() }
 
         let engineToUse: SummarizationEngine?
 
@@ -801,10 +804,7 @@ class SummaryManager: ObservableObject {
             // Use the AI engine to process the complete text
             result = try await engine.processComplete(text: text)
         } catch {
-            // If the task was cancelled, propagate CancellationError immediately — don't retry
-            if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
-                throw CancellationError()
-            }
+            try propagateInterruption(error)
             // Don't retry content safety blocks — they'll just fail again
             if let sumError = error as? SummarizationError, case .contentSafetyBlock = sumError {
                 throw sumError
@@ -832,10 +832,7 @@ class SummaryManager: ObservableObject {
                 result = try await engine.processComplete(text: text)
                 AppLog.shared.summarization("AI engine retry succeeded")
             } catch {
-                // If cancelled during retry, propagate CancellationError
-                if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
-                    throw CancellationError()
-                }
+                try propagateInterruption(error)
                 AppLog.shared.summarization("AI engine retry failed: \(error)", level: .error)
 
                 // Handle the error and provide recovery options
@@ -909,17 +906,9 @@ class SummaryManager: ObservableObject {
             handleError(SummarizationError.processingFailed(reason: "Summary quality below threshold"), context: "Summary Quality", recordingName: recordingName)
         }
 
-        // Update the recording name if we generated a better one
-        if finalRecordingName != recordingName {
-            try await updateRecordingNameWithAI(
-                from: recordingName,
-                recordingURL: recordingURL,
-                transcript: text,
-                contentType: contentType,
-                tasks: result.tasks,
-                reminders: result.reminders,
-                titles: result.titles,
-                coordinator: coordinator
+        if let coordinator, finalRecordingName != recordingName {
+            try await updateRecordingName(
+                from: recordingName, to: finalRecordingName, recordingURL: recordingURL, coordinator: coordinator
             )
         }
 
@@ -936,30 +925,22 @@ class SummaryManager: ObservableObject {
 
     // MARK: - Background Task Helpers
 
-    private func beginSummaryBackgroundTask() {
-        guard summaryBackgroundTaskID == .invalid else { return }
-        summaryBackgroundTaskID = PlatformBackgroundTask.begin(name: "AISummarization") { [weak self] in
-            // Expiration handler — iOS is about to kill us
-            AppLog.shared.summarization("Background task expiring for summarization", level: .default)
-            Task { @MainActor [weak self] in
-                self?.endSummaryBackgroundTask()
-            }
-        }
-        if summaryBackgroundTaskID != .invalid {
-            let remaining = PlatformBackgroundTask.remainingTime
-            if remaining != Double.greatestFiniteMagnitude {
-                AppLog.shared.summarization("Background task started - \(Int(remaining))s remaining", level: .debug)
-            } else {
-                AppLog.shared.summarization("Background task started - unlimited time (foreground or audio session active)", level: .debug)
-            }
-        }
-    }
+    /// Each standalone request owns its own assertion, including during overlapping calls.
+    @MainActor
+    private final class StandaloneSummaryActivity {
+        private var id: PlatformBackgroundTask.ID = .invalid
 
-    private func endSummaryBackgroundTask() {
-        guard summaryBackgroundTaskID != .invalid else { return }
-        AppLog.shared.summarization("Ending summarization background task", level: .debug)
-        PlatformBackgroundTask.end(summaryBackgroundTaskID)
-        summaryBackgroundTaskID = .invalid
+        init() {
+            id = PlatformBackgroundTask.begin(name: "AISummarization") { [weak self] in
+                Task { @MainActor in self?.end() }
+            }
+        }
+
+        func end() {
+            guard id != .invalid else { return }
+            PlatformBackgroundTask.end(id)
+            id = .invalid
+        }
     }
 
     // MARK: - Fallback Basic Summary Generation
@@ -1048,17 +1029,9 @@ class SummaryManager: ObservableObject {
             handleError(SummarizationError.processingFailed(reason: "Basic summary quality below threshold"), context: "Basic Summary Quality", recordingName: recordingName)
         }
 
-        // Update the recording name if we generated a better one
-        if finalRecordingName != recordingName {
-            try await updateRecordingNameWithAI(
-                from: recordingName,
-                recordingURL: recordingURL,
-                transcript: text,
-                contentType: contentType,
-                tasks: tasks,
-                reminders: reminders,
-                titles: [],
-                coordinator: coordinator
+        if let coordinator, finalRecordingName != recordingName {
+            try await updateRecordingName(
+                from: recordingName, to: finalRecordingName, recordingURL: recordingURL, coordinator: coordinator
             )
         }
 
@@ -1217,29 +1190,6 @@ class SummaryManager: ObservableObject {
 
         AppLog.shared.summarization("Generated name: \(LogPrivacy.describe(validatedName))", level: .debug)
         return validatedName
-    }
-
-    func updateRecordingNameWithAI(from oldName: String, recordingURL: URL, transcript: String, contentType: ContentType, tasks: [TaskItem], reminders: [ReminderItem], titles: [TitleItem], coordinator: AppDataCoordinator?) async throws {
-        AppLog.shared.summarization("Updating recording name using AI analysis", level: .debug)
-
-        // Generate intelligent name using AI analysis
-        let newName = generateIntelligentRecordingName(from: transcript, contentType: contentType, tasks: tasks, reminders: reminders, titles: titles)
-
-        // Only update if the new name is different and meaningful
-        if newName != oldName && !newName.isEmpty && newName != "Recording" {
-            AppLog.shared.summarization(
-                "Updating recording name (\(LogPrivacy.describe(oldName)) to \(LogPrivacy.describe(newName)))",
-                level: .debug
-            )
-            if let coordinator = coordinator {
-                try await updateRecordingName(from: oldName, to: newName, recordingURL: recordingURL, coordinator: coordinator)
-            } else {
-                AppLog.shared.summarization("No coordinator provided, skipping Core Data update", level: .default)
-            }
-
-        } else {
-            AppLog.shared.summarization("Keeping original name '\(oldName)' (no meaningful improvement found)", level: .debug)
-        }
     }
 
     private func updateRecordingName(from oldName: String, to newName: String, recordingURL: URL, coordinator: AppDataCoordinator) async throws {

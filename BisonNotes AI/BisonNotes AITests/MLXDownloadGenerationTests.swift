@@ -15,7 +15,7 @@ final class MLXDownloadGenerationTests: XCTestCase {
             defaults.set(oldMarker, forKey: markerKey)
         }
 
-        defaults.set("tests/maintenance-queue-\(UUID())", forKey: modelKey)
+        defaults.set(MLXSwiftSettingsKeys.smallModelId, forKey: modelKey)
         let downloads = ControlledMLXDownloads()
         let manager = MLXSwiftDownloadManager(
             downloadOperation: { _ in try await downloads.run() },
@@ -49,7 +49,7 @@ final class MLXDownloadGenerationTests: XCTestCase {
             defaults.set(oldMarker, forKey: markerKey)
         }
 
-        defaults.set("tests/maintenance-cancel-\(UUID())", forKey: modelKey)
+        defaults.set(MLXSwiftSettingsKeys.smallModelId, forKey: modelKey)
         let downloads = ControlledMLXDownloads()
         let manager = MLXSwiftDownloadManager(
             downloadOperation: { _ in try await downloads.run() },
@@ -100,8 +100,8 @@ final class MLXDownloadGenerationTests: XCTestCase {
             defaults.set(oldModel, forKey: modelKey)
             defaults.set(oldMarker, forKey: markerKey)
         }
-        let cancelled = "tests/generation-\(UUID())"
-        let replacement = "tests/generation-\(UUID())"
+        let cancelled = MLXSwiftSettingsKeys.smallModelId
+        let replacement = MLXSwiftSettingsKeys.defaultModelId
         let downloads = ControlledMLXDownloads()
         var cleanedModels: [String] = []
         let manager = MLXSwiftDownloadManager(
@@ -142,7 +142,7 @@ final class MLXDownloadGenerationTests: XCTestCase {
         let markerKey = MLXSwiftSettingsKeys.inFlightDownloadModelID
         let oldModel = defaults.object(forKey: modelKey)
         let oldMarker = defaults.object(forKey: markerKey)
-        let model = "tests/generation-\(UUID())"
+        let model = MLXSwiftSettingsKeys.smallModelId
         defaults.set(model, forKey: modelKey)
         defer {
             defaults.set(oldModel, forKey: modelKey)

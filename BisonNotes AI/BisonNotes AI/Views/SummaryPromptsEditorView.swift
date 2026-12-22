@@ -322,7 +322,8 @@ struct SummaryPromptEditorView: View {
         case .personalNotes:
             return "BisonNotes still treats this as personal notes and leaves tasks, reminders, and titles unchanged."
         case .custom:
-            return "Replaces Summary Detail and Comedy Mode. Tasks, reminders, and titles are not affected."
+            return "On Device AI keeps Summary Detail. Other engines use your length instructions. "
+                + "Custom prompts replace Comedy Mode and leave tasks, reminders and titles unchanged."
         case .standard:
             return ""
         }

@@ -4,7 +4,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/Version-3.0-success?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-3.1-success?style=for-the-badge)
 ![iOS](https://img.shields.io/badge/iOS%20%7C%20iPadOS-18.5+-blue?style=for-the-badge&logo=apple)
 ![macOS](https://img.shields.io/badge/macOS-15+-lightgrey?style=for-the-badge&logo=apple)
 ![watchOS](https://img.shields.io/badge/watchOS-11.5+-black?style=for-the-badge&logo=apple)
@@ -22,6 +22,25 @@ tasks, and reminders. By default everything runs on your device: Parakeet
 transcribes and MLX Swift summarizes. Cloud engines are used only if you
 choose them.
 
+## What’s new in 3.1
+
+- **Choose how to summarize a long recording.** Quick favors speed, Sectioned
+  writes topic sections, and Comprehensive reviews connections across the
+  recording. Sectioned is the default on iPhone and iPad. Mac defaults to
+  Comprehensive. Use Regenerate to try another mode on one recording.
+- **Run Bonsai 2 locally.** Choose 2B, 4B, or 9B according to device memory.
+  Macs with 16 GB or more can also use Bonsai 2.5 27B. Older models remain
+  usable where installed, but you can’t download them again after deletion.
+- **Pick up a paused summary.** BisonNotes saves completed passes on the device.
+  On supported iPhones and iPads, a manually started summary can continue in
+  the background if the system grants GPU access. If work pauses, reopen the
+  app and it resumes when the device is cool.
+- **Check a compatible model’s limits.** Compatible API settings show reported
+  context and output limits, reasoning support, and the source of those values.
+
+See the [3.1 guide](https://www.bisonnetworking.com/bisonnotes-ai-v3-1/) for setup and
+[release notes](docs/release-history.md#31) for recording and recovery fixes.
+
 ## Features
 
 - 🎙️ **Record anywhere**: iPhone, iPad, Apple Watch, and Mac, with pause and
@@ -33,7 +52,7 @@ choose them.
 - ⌚️ **Independent Watch recorder**: records on its own and sends complete files
   to the phone, even after going offline.
 - 🖥️ **Mac meeting capture**: mix system audio with your microphone, with
-  automatic recovery when a device drops.
+  echo reduction and automatic recovery when a device drops.
 - 🔒 **On-device by default**: Parakeet transcription, optional local speaker
   labels, and Ternary Bonsai summaries, all without sending audio anywhere.
 - 🤖 **Your choice of AI**: On Device AI, Apple Intelligence, Mistral AI, Google
@@ -61,7 +80,7 @@ choose them.
 | | |
 | --- | --- |
 | [Features and usage](docs/features.md) | Recording, transcription engines, speaker labels, AI engines, beta features, importing, iCloud sync, and archiving |
-| [User guide](https://www.bisonnetworking.com/bisonnotes-ai/) | The complete guide for the current release ([sources and older versions](docs/user-guide/README.md)) |
+| [App Store user guide](https://www.bisonnetworking.com/bisonnotes-ai/) | The complete guide for the current release ([sources and older versions](docs/user-guide/README.md)) |
 | [Release history](docs/release-history.md) | What changed in each release |
 | [Mistral AI free setup](docs/mistral-free-setup.md) | Free cloud transcription and summaries with no credit card |
 | [Development](docs/development.md) | Requirements, build and test, architecture, and configuration |

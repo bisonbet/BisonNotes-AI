@@ -20,15 +20,49 @@ enum MLXSwiftSettingsKeys {
     static let repetitionPenalty = "mlxSwiftRepeatPenalty"
     static let inFlightDownloadModelID = "mlxSwiftInFlightDownloadModelID"
 
-    static let smallModelId = "prism-ml/Ternary-Bonsai-1.7B-mlx-2bit"
-    static let defaultModelId = "prism-ml/Ternary-Bonsai-4B-mlx-2bit"
-    static let largeModelId = "prism-ml/Ternary-Bonsai-8B-mlx-2bit"
-    static let macModelId = "prism-ml/Ternary-Bonsai-27B-mlx-2bit"
+    static let smallModelId = "prism-ml/Ternary-Bonsai-2-2B-mlx-2bit"
+    static let defaultModelId = "prism-ml/Ternary-Bonsai-2-4B-mlx-2bit"
+    static let largeModelId = "prism-ml/Ternary-Bonsai-2-9B-mlx-2bit"
+    static let macModelId = "prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"
+    static let bonsai2IDs: Set<String> = [smallModelId, defaultModelId, largeModelId, macModelId]
+    static let legacyNoticeShown = "hasShownLegacyBonsaiUpgradeNotice"
+    static let draftEnabled = "bonsai25DraftEnabled"
+    static let draftRAMGB: Double = 24
+
+    static func supportsDraft(for id: String, ramGB: Double) -> Bool {
+        id == macModelId && isSelectableOnCurrentPlatform(id) && ramGB >= draftRAMGB
+    }
+
+    static func canDownload(_ id: String) -> Bool {
+        bonsai2IDs.contains(id) && isSelectableOnCurrentPlatform(id)
+    }
+
+    static let legacySmallModelId = "prism-ml/Ternary-Bonsai-1.7B-mlx-2bit"
+    static let legacyDefaultModelId = "prism-ml/Ternary-Bonsai-4B-mlx-2bit"
+    static let legacyLargeModelId = "prism-ml/Ternary-Bonsai-8B-mlx-2bit"
+    static let legacyMacModelId = "prism-ml/Ternary-Bonsai-27B-mlx-2bit"
+    static let legacyIDs: Set<String> = [legacySmallModelId, legacyDefaultModelId, legacyLargeModelId, legacyMacModelId]
+
+    static func isInstalledLegacyModel(_ id: String) -> Bool {
+        #if canImport(MLXLLM) && canImport(MLXLMCommon)
+        return legacyIDs.contains(id) && isSelectableOnCurrentPlatform(id) && LocalMLXModels.isComplete(id)
+        #else
+        return false
+        #endif
+    }
+
+    static var hasInstalledLegacyModels: Bool {
+        legacyIDs.contains(where: isInstalledLegacyModel)
+    }
+
+    static func contextSize(for id: String, thinking: Bool) -> Int {
+        let context = UserDefaults.standard.object(forKey: contextTokens) as? Int
+            ?? DeviceCapabilities.onDeviceAIContextSize
+        // Reserve room for the full 8K thinking response plus its prompt.
+        return thinking && bonsai2IDs.contains(id) ? max(context, 12_288) : context
+    }
+
     static let defaultMaxTokens = 2700
-    static let defaultTemperature: Double = 0.7
-    static let defaultTopK = 40
-    static let defaultTopP: Double = 0.95
-    static let defaultRepetitionPenalty: Double = 1.1
 
     // MARK: Device Tiers
 
@@ -42,12 +76,16 @@ enum MLXSwiftSettingsKeys {
         smallModelId: 4.0,
         defaultModelId: 6.0,
         largeModelId: 8.0,
+        legacySmallModelId: 4,
+        legacyDefaultModelId: 6,
+        legacyLargeModelId: 8,
+        legacyMacModelId: 16,
         macModelId: 16.0
     ]
 
     /// The model a device should start on when nothing has been chosen yet.
     /// Returns nil below the 4GB floor, where MLX is unavailable entirely.
-    /// The 8B and 27B models stay opt-in rather than becoming a default.
+    /// The 9B model is opt-in.
     static func recommendedModelId(forRAM ramGB: Double) -> String? {
         guard ramGB >= minimumSupportedRAMGB else { return nil }
         return ramGB < 6.0 ? smallModelId : defaultModelId
@@ -56,11 +94,15 @@ enum MLXSwiftSettingsKeys {
     /// Clamps a model id to one this device can actually run. A selection
     /// carried over from a larger device (or from the Mac-only 27B catalog)
     /// would otherwise strand the engine on a model it can never load.
-    static func supportedModelId(_ modelId: String?, forRAM ramGB: Double) -> String? {
+    static func supportedModelId(
+        _ modelId: String?, forRAM ramGB: Double,
+        installedLegacy: (String) -> Bool = isInstalledLegacyModel
+    ) -> String? {
         guard let modelId,
               let requiredRAM = minimumRAMGB[modelId],
               ramGB >= requiredRAM,
-              isSelectableOnCurrentPlatform(modelId) else {
+              isSelectableOnCurrentPlatform(modelId),
+              bonsai2IDs.contains(modelId) || (legacyIDs.contains(modelId) && installedLegacy(modelId)) else {
             return recommendedModelId(forRAM: ramGB)
         }
         return modelId
@@ -87,7 +129,7 @@ enum MLXSwiftSettingsKeys {
         #if os(macOS)
         return true
         #else
-        return modelId != macModelId
+        return modelId != macModelId && modelId != legacyMacModelId
         #endif
     }
 }
@@ -150,8 +192,11 @@ final class MLXSwiftDownloadManager: ObservableObject {
             ?? MLXSwiftSettingsKeys.defaultModelId
     }
 
-    var modelDisplayName: String {
-        modelId.components(separatedBy: "/").last ?? modelId
+    var pendingModelID: String? { activeDownloadModelID ?? queuedDownloadModelID }
+
+    var downloadDisplayName: String {
+        let id = pendingModelID ?? modelId
+        return MLXModelOption.current.first { $0.id == id }?.displayName ?? "On-Device AI"
     }
 
     init(
@@ -229,8 +274,8 @@ final class MLXSwiftDownloadManager: ObservableObject {
         startDownload(for: modelId)
     }
 
-    private func startDownload(for id: String) {
-        guard !isDownloading else { return }
+    func startDownload(for id: String) {
+        guard !isDownloading, MLXSwiftSettingsKeys.canDownload(id) else { return }
         if isCacheMaintenanceInProgress {
             queuedDownloadModelID = id
             isDownloadQueued = true
@@ -255,25 +300,7 @@ final class MLXSwiftDownloadManager: ObservableObject {
 
         downloadTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.downloadGeneration == generation {
-                    self.isDownloading = false
-                    self.downloadTask = nil
-                    self.activeDownloadModelID = nil
-                    if UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.inFlightDownloadModelID) == id {
-                        UserDefaults.standard.removeObject(forKey: MLXSwiftSettingsKeys.inFlightDownloadModelID)
-                    }
-                } else {
-                    // Cancelled, and the state above belongs to whoever replaced
-                    // us. Only report that this task has stopped writing. The
-                    // in-flight marker is left alone: it names the download that
-                    // owns it now, and clearing it could expose blobs still landing.
-                    self.releaseUnwindingWriter(for: id)
-                }
-                // Whichever branch ran, this task has stopped writing. If it was the
-                // last one, any cleanup an earlier finish had to skip can run now.
-                self.drainDeferredBlobCleanups()
-            }
+            defer { self.finishDownloadTask(for: id, generation: generation) }
             guard !Task.isCancelled, self.downloadGeneration == generation else { return }
             do {
                 if let operation = self.downloadOperation {
@@ -301,6 +328,26 @@ final class MLXSwiftDownloadManager: ObservableObject {
                 }
             }
         }
+    }
+
+    private func finishDownloadTask(for id: String, generation: Int) {
+        if downloadGeneration == generation {
+            isDownloading = false
+            downloadTask = nil
+            activeDownloadModelID = nil
+            if UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.inFlightDownloadModelID) == id {
+                UserDefaults.standard.removeObject(forKey: MLXSwiftSettingsKeys.inFlightDownloadModelID)
+            }
+        } else {
+            // Cancelled, and the state above belongs to whoever replaced
+            // us. Only report that this task has stopped writing. The
+            // in-flight marker is left alone: it names the download that
+            // owns it now, and clearing it could expose blobs still landing.
+            releaseUnwindingWriter(for: id)
+        }
+        // Whichever branch ran, this task has stopped writing. If it was the
+        // last one, any cleanup an earlier finish had to skip can run now.
+        drainDeferredBlobCleanups()
     }
 
     private func cleanUpCompletedDownload(for id: String) {
@@ -386,9 +433,9 @@ final class MLXSwiftDownloadManager: ObservableObject {
         downloadError = nil
     }
 
-    func deleteModel() {
+    func deleteModel(id: String) {
         #if canImport(MLXLLM) && canImport(MLXLMCommon)
-        let id = modelId
+        guard MLXSwiftSettingsKeys.minimumRAMGB[id] != nil, pendingModelID != id else { return }
         if isCacheMaintenanceInProgress {
             if !queuedModelDeletionIDs.contains(id) {
                 queuedModelDeletionIDs.append(id)
@@ -409,8 +456,9 @@ final class MLXSwiftDownloadManager: ObservableObject {
         do {
             try removeModelFiles(for: id)
             if modelId == id {
-                isModelDownloaded = false
+                MLXSwiftSettingsKeys.normalizeStoredModelId(ramGB: DeviceCapabilities.totalRAMInGB)
             }
+            refreshModelStatus()
             AppLog.shared.summarization("[MLXSwift] Model deleted: \(id)")
         } catch {
             downloadError = "Failed to delete: \(error.localizedDescription)"
@@ -490,7 +538,12 @@ final class MLXSwiftEngine: SummarizationEngine, ConnectionTestable {
             )
         }
 
-        #if canImport(MLXLLM) && canImport(MLXLMCommon)
+        #if targetEnvironment(simulator)
+        // The MLX allocator initializes Metal even for CPU arrays in this build.
+        throw SummarizationError.configurationRequired(
+            message: "On-device MLX summaries require a physical device."
+        )
+        #elseif canImport(MLXLLM) && canImport(MLXLMCommon)
         return try await service.processComplete(text: text)
         #else
         throw SummarizationError.configurationRequired(
@@ -556,10 +609,9 @@ enum MLXSwiftResponseCleaner {
 /// Prompt text for the MLX Swift engine. Kept outside the MLX-only service so
 /// tests can check it without linking MLX.
 enum MLXSwiftPromptBuilder {
-    static func systemInstruction(_ composer: SummaryPromptComposer) -> String {
-        // The detail block and the summary's format travel in each request's
-        // prompt, sized to its transcript, so they are not repeated here. A
-        // custom prompt replaces both, so these lines defer to it.
+    static func systemInstruction(
+        _ composer: SummaryPromptComposer, narrative: MLXNarrative, section: Bool = false
+    ) -> String {
         let summaryItem = composer.summaryFormatting(
             "1. A summary based on what was actually discussed",
             customReplacement: "1. A summary written as \(SummaryPromptComposer.customInstructions) describe, based on what was actually discussed"
@@ -590,20 +642,28 @@ enum MLXSwiftPromptBuilder {
     4. Suggested titles based on the ACTUAL main topics discussed
 
     \(summaryGuidance)
+    \(narrative.guidance(section: section))
     """
     }
 
     /// The analysis prompt for a whole transcript or one chunk of it.
-    static func completePrompt(transcript: String, _ composer: SummaryPromptComposer) -> String {
-        let wordCount = transcript.split(whereSeparator: { $0.isWhitespace }).count
-        let detailInstructions = composer.detailInstructions(
-            forSourceWordCount: wordCount
-        )
-        // A custom prompt owns the Summary section's structure, so it gets no
-        // fixed outline; the other section headers stay for the parser.
+    static func completePrompt(
+        transcript: String, _ composer: SummaryPromptComposer, section: Bool = false
+    ) -> String {
+        let detailInstructions = composer.detailInstructions(systemSetsLength: true)
         let summaryRequest: String
         let summaryFormat: String
-        if composer.ownsSummaryFormat {
+        if section {
+            summaryRequest = """
+            1. Write the finished narrative for this portion of the recording using the system depth guidance.
+               \(detailInstructions)
+            """
+            summaryFormat = """
+            ## Summary
+            ### [Specific topic of this discussion]
+            [Fully develop this section from the transcript.]
+            """
+        } else if composer.ownsSummaryFormat {
             summaryRequest = """
             1. A SUMMARY written according to \(SummaryPromptComposer.customInstructions)
                \(detailInstructions)
@@ -611,7 +671,7 @@ enum MLXSwiftPromptBuilder {
             """
             summaryFormat = """
             ## Summary
-            [Write the summary exactly as \(SummaryPromptComposer.customInstructions) describe]
+            [Follow \(SummaryPromptComposer.customInstructions) and the system depth guidance]
             """
         } else {
             summaryRequest = """
@@ -670,20 +730,14 @@ enum MLXSwiftPromptBuilder {
         """
     }
 
-    /// Merges per-chunk analyses; `originalWordCount` sizes the summary to the full transcript.
-    static func consolidationPrompt(
-        encodedChunks: String,
-        originalWordCount: Int,
-        _ composer: SummaryPromptComposer
-    ) -> String {
-        let detailInstructions = composer.detailInstructions(
-            forSourceWordCount: originalWordCount
-        )
+    /// Used only for shorter inputs that required splitting to fit the context.
+    static func consolidationPrompt(encodedChunks: String, _ composer: SummaryPromptComposer) -> String {
+        let detailInstructions = composer.detailInstructions(systemSetsLength: true)
         let summaryFormat: String
         if composer.ownsSummaryFormat {
             summaryFormat = """
             ## Summary
-            [One unified summary written exactly as \(SummaryPromptComposer.customInstructions) describe]
+            [One unified summary following \(SummaryPromptComposer.customInstructions) and the system depth guidance]
             """
         } else {
             summaryFormat = """
@@ -771,15 +825,25 @@ extension MLXSwiftDownloadManager {
     private func performDownload(modelID id: String, generation: Int) async throws {
         let diskWriteSignpost = DiskWriteSignposts.begin(.modelDownload)
         defer { DiskWriteSignposts.end(diskWriteSignpost) }
-        let config = ModelConfiguration(id: id)
-        _ = try await downloadModel(hub: defaultHubApi, configuration: config) { [weak self] progress in
+        var files = LocalMLXModels.bonsaiFiles
+        #if os(macOS)
+        let includeDraft = id == MLXSwiftSettingsKeys.macModelId && BonsaiDraft.requested
+        if includeDraft {
+            if checkModelExists(modelId: id) { files = [] }
+            files.append(BonsaiDraft.filename)
+        }
+        #endif
+        try await LocalMLXModels.download(id: id, matching: files) { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self, self.downloadGeneration == generation, self.isDownloading else { return }
                 self.downloadProgress = progress.fractionCompleted
             }
         }
 
-        // `defaultHubApi` downloads through a content-addressed blob cache and then
+        #if os(macOS)
+        if includeDraft && !BonsaiDraft.isInstalled { throw CocoaError(.fileReadCorruptFile) }
+        #endif
+        // The Hub downloads through a content-addressed blob cache and then
         // copies the result into its `downloadBase`, so a finished model sits on disk
         // twice — 15.8 GB for a 7.9 GB model.
         //
@@ -805,22 +869,15 @@ extension MLXSwiftDownloadManager {
     }
 
     func checkModelExists(modelId: String) -> Bool {
-        let config = ModelConfiguration(id: modelId)
-        let dir = config.modelDirectory(hub: defaultHubApi)
-        return CacheMaintenancePolicy.isMaterializedModelComplete(at: dir)
+        LocalMLXModels.isComplete(modelId)
     }
 
-    func removeModelFiles() throws {
-        try removeModelFiles(for: modelId)
-    }
-
-    func removeModelFiles(for modelID: String) throws {
-        let config = ModelConfiguration(id: modelID)
-        let dir = config.modelDirectory(hub: defaultHubApi)
+    private func removeModelFiles(for modelID: String) throws {
+        let dir = LocalMLXModels.directory(modelID)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
         }
-        // `defaultHubApi` downloads through a content-addressed blob cache and then
+        // The Hub client downloads through a content-addressed blob cache and then
         // copies into its `downloadBase`, so the directory above is only half of what
         // the model occupies. Removing just it left a full second copy behind — two
         // "deleted" models were still costing 3.3 GB. `CacheMaintenanceService` also
@@ -859,6 +916,7 @@ private actor MLXSwiftService {
     /// This is deliberately below the previous always-on allowance.
     private static let thinkingTokenAllowance = 1_536
 
+    private var draft: MTPDrafterContainer?
     private var modelContainer: ModelContainer?
     private var loadedModelId: String?
     /// Held outside actor isolation so the nonisolated deinit can unregister
@@ -867,11 +925,6 @@ private actor MLXSwiftService {
     private let memoryObservers = LifecycleObserverTokens()
     private var hasMemoryObserver = false
     private var receivedMemoryWarning = false
-
-    /// Maximum input tokens per chunk for MLX inference. With the Metal buffer
-    /// cache capped, memory growth during inference stays bounded. This limit
-    /// prevents extremely long single prompts from exceeding KV cache capacity.
-    private static let mlxMaxInputTokens = 12288
 
     init() {}
 
@@ -902,15 +955,19 @@ private actor MLXSwiftService {
     func unloadModel() {
         if modelContainer != nil {
             let before = Memory.snapshot()
+            draft = nil
             modelContainer = nil
             loadedModelId = nil
             Memory.clearCache()
             let after = Memory.snapshot()
+            let freed = Int(before.activeMemory + before.cacheMemory) - Int(after.activeMemory + after.cacheMemory)
             AppLog.shared.summarization(
-                "[MLXSwift] Model unloaded — freed "
-                + "\((before.activeMemory + before.cacheMemory - after.activeMemory - after.cacheMemory) / (1024*1024))MB "
+                "[MLXSwift] Model unloaded — freed \(max(0, freed) / (1024 * 1024))MB "
                 + "(active: \(after.activeMemory / (1024*1024))MB, cache: \(after.cacheMemory / (1024*1024))MB)"
             )
+        } else {
+            // Cancellation can arrive after allocating weights but before installing the container.
+            Memory.clearCache()
         }
         receivedMemoryWarning = false
     }
@@ -926,9 +983,14 @@ private actor MLXSwiftService {
     }
 
     func processComplete(text: String) async throws -> SummarizationResult {
-        try await MLXModelResourceCoordinator.shared.withExclusive {
+        let id = configuredModelId
+        let name = MLXModelOption.available.first { $0.id == id }?.displayName ?? id
+        let monitor = MLXRunMonitor(model: name)
+        return try await MLXModelResourceCoordinator.shared.withExclusive {
             do {
-                let result = try await self.processCompleteUnlocked(text: text)
+                let result = try await monitor.run {
+                    try await self.processCompleteUnlocked(text: text, modelID: id, monitor: monitor)
+                }
                 await self.unloadModel()
                 return result
             } catch {
@@ -938,147 +1000,113 @@ private actor MLXSwiftService {
         }
     }
 
-    private func processCompleteUnlocked(text: String) async throws -> SummarizationResult {
+    private func processCompleteUnlocked(
+        text: String, modelID: String, monitor: MLXRunMonitor
+    ) async throws -> SummarizationResult {
         ensureMemoryObserver()
         receivedMemoryWarning = false
-
-        let tokenCount = TokenManager.getTokenCount(text)
-        // Use a hard cap well below the device context window to keep peak memory
-        // manageable. MLX loads the full model into Metal buffers (no mmap), so
-        // every token of KV cache and activation memory is additive.
-        let inputLimit = min(
-            Self.mlxMaxInputTokens,
-            max(1_500, configuredContextTokens - configuredGenerationTokenBudget - 700)
-        )
-
-        AppLog.shared.summarization("[MLXSwift] Transcript: \(tokenCount) tokens, input limit: \(inputLimit) tokens/chunk")
-
-        let result: SummarizationResult
-        if tokenCount > inputLimit {
-            AppLog.shared.summarization("[MLXSwift] Chunking transcript into ~\(inputLimit)-token pieces", level: .debug)
-            result = try await processChunked(text: text, maxTokens: inputLimit)
-        } else {
-            result = try await runCompletePrompt(transcript: text, contentHint: ContentAnalyzer.classifyContent(text))
+        let container = try await loadContainer(modelID: modelID)
+        try MLXInterruption.checkTemperature()
+        let tokenizer = await container.tokenizer
+        let count: @Sendable (String) -> Int = { text in tokenizer.encode(text: text, addSpecialTokens: false).count }
+        let mode = MLXProcessingMode.current
+        let workflow = MLXWorkflow(
+            model: modelID, mode: mode, monitor: monitor, count: count,
+            output: generationBudget(for: modelID, thinking: false),
+            thinkingBudget: generationBudget(for: modelID, thinking: true),
+            light: thinkingRequested(for: modelID) && MLXSummaryJob.current?.skipThinking != true
+        ) { prompt, instructions, pass in
+            try await self.generate(prompt: prompt, instructions: instructions, pass: pass, monitor: monitor)
         }
-
-        return result
+        return try await workflow.run(text)
     }
 
-    private func processChunked(text: String, maxTokens: Int) async throws -> SummarizationResult {
-        let chunks = TokenManager.chunkText(text, maxTokens: maxTokens)
-        var chunkResults: [MLXSwiftStructuredResponse] = []
-
-        for (index, chunk) in chunks.enumerated() {
-            // Bail out if iOS has signaled memory pressure between chunks
-            try checkMemoryPressure()
-
-            AppLog.shared.summarization("[MLXSwift] Processing chunk \(index + 1)/\(chunks.count)", level: .debug)
-            let result = try await runCompletePrompt(
-                transcript: chunk,
-                contentHint: ContentAnalyzer.classifyContent(chunk)
-            )
-            chunkResults.append(
-                MLXSwiftStructuredResponse(
-                    summary: result.summary,
-                    tasks: result.tasks,
-                    reminders: result.reminders,
-                    titles: result.titles,
-                    contentType: result.contentType
-                )
-            )
-        }
-
-        return try await consolidate(
-            chunkResults: chunkResults,
-            originalContentType: ContentAnalyzer.classifyContent(text),
-            originalWordCount: text.split(whereSeparator: { $0.isWhitespace }).count
+    private func generate(
+        prompt: String, instructions: String, pass: MLXPass, monitor: MLXRunMonitor
+    ) async throws -> String {
+        try checkMemoryPressure()
+        try await monitor.begin(pass)
+        guard let container = modelContainer, let modelID = loadedModelId else { throw MLXInterruption.incomplete }
+        let speculation = try draft.map { try SpeculativeDecodingConfig(mtpDrafter: $0, blockSize: 2) }
+        let sampling = MLXSampling(
+            modelID: modelID, thinking: pass.thinking, defaults: speculation == nil ? .standard : nil
         )
-    }
-
-    private func runCompletePrompt(transcript: String, contentHint: ContentType) async throws -> SummarizationResult {
-        let prompt = MLXSwiftPromptBuilder.completePrompt(transcript: transcript, SummaryPromptComposer.current)
-        let rawResponse = try await generate(prompt: prompt)
-        return MLXSwiftResponseParser.parseMarkdown(rawResponse, fallbackText: transcript)
-    }
-
-    private func consolidate(
-        chunkResults: [MLXSwiftStructuredResponse],
-        originalContentType: ContentType,
-        originalWordCount: Int
-    ) async throws -> SummarizationResult {
-        let encodedChunks = chunkResults.enumerated().map { index, result in
-            """
-            Chunk \(index + 1):
-            Summary:
-            \(result.summary)
-
-            Tasks:
-            \(result.tasks.map { "- \($0.text)" }.joined(separator: "\n"))
-
-            Reminders:
-            \(result.reminders.map { "- \($0.text)" }.joined(separator: "\n"))
-
-            Titles:
-            \(result.titles.map { "- \($0.text)" }.joined(separator: "\n"))
-            """
-        }.joined(separator: "\n\n")
-
-        let prompt = MLXSwiftPromptBuilder.consolidationPrompt(
-            encodedChunks: encodedChunks,
-            originalWordCount: originalWordCount,
-            SummaryPromptComposer.current
-        )
-        let rawResponse = try await generate(prompt: prompt)
-        return MLXSwiftResponseParser.parseMarkdown(rawResponse, fallbackText: encodedChunks)
-    }
-
-    private var systemInstruction: String {
-        MLXSwiftPromptBuilder.systemInstruction(SummaryPromptComposer.current)
-    }
-
-    private func generate(prompt: String) async throws -> String {
-        try Task.checkCancellation()
-        let container = try await loadContainer()
-        try Task.checkCancellation()
         let parameters = GenerateParameters(
-            maxTokens: configuredGenerationTokenBudget,
-            maxKVSize: configuredContextTokens,
+            maxTokens: generationBudget(for: modelID, thinking: pass.thinking),
+            maxKVSize: MLXSwiftSettingsKeys.contextSize(for: modelID, thinking: pass.thinking),
             kvBits: 4,
             kvGroupSize: 64,
-            temperature: configuredTemperature,
-            topP: configuredTopP,
-            topK: configuredTopK,
-            repetitionPenalty: configuredRepetitionPenalty,
-            prefillStepSize: 256
+            temperature: speculation == nil && (!pass.structured || pass.thinking) ? Float(sampling.temperature) : 0,
+            topP: Float(sampling.topP),
+            topK: sampling.topK,
+            minP: 0,
+            repetitionPenalty: Float(sampling.repetitionPenalty),
+            repetitionContextSize: sampling.penaltyWindow,
+            presencePenalty: speculation == nil ? sampling.presencePenalty : nil,
+            presenceContextSize: sampling.penaltyWindow,
+            prefill: .init(stepSize: 256)
         )
-        let templateContext: [String: any Sendable]?
-        if isThinkingModeEnabled {
-            templateContext = ["enable_thinking": true]
-            AppLog.shared.summarization(
-                "[MLXSwift] Light thinking enabled: \(Self.thinkingTokenAllowance)-token hidden reasoning allowance, "
-                + "\(configuredMaxTokens)-token final-output target"
-            )
-        } else {
-            templateContext = nil
-        }
+        let templateContext: [String: any Sendable]? = modelID == MLXSwiftSettingsKeys.legacyMacModelId
+            ? ["enable_thinking": pass.thinking]
+            : sampling.enableThinking.map { ["enable_thinking": $0] }
 
         let session = ChatSession(
             container,
-            instructions: systemInstruction,
+            instructions: instructions,
+            speculativeDecoding: speculation,
             generateParameters: parameters,
             additionalContext: templateContext
         )
 
-        let response = try await session.respond(to: prompt)
+        return try await readResponse(session, prompt: prompt, pass: pass, monitor: monitor)
+    }
+
+    private func readResponse(
+        _ session: ChatSession, prompt: String, pass: MLXPass, monitor: MLXRunMonitor
+    ) async throws -> String {
+        var response = ""
+        var completed = false
+        do {
+            try MLXGPUAccess.current?.check()
+            for try await event in session.observe(to: prompt, using: MLXTokenCounter(monitor: monitor)) {
+                try Task.checkCancellation()
+                switch event {
+                case .chunk(let fragment):
+                    response += fragment
+                case .reasoning:
+                    continue
+                case .info(let info):
+                    completed = info.stopReason == .stop
+                    AppLog.shared.summarization(
+                        "[MLX] \(pass.title), thinking=\(pass.thinking), \(info.generationTokenCount) tokens, "
+                        + "\(info.tokensPerSecond) tokens/s, stop=\(info.stopReason)"
+                    )
+                case .toolCall, .rejectedToolCall, .steering:
+                    throw MLXInterruption.incomplete
+                }
+            }
+        } catch {
+            await session.synchronize()
+            throw error
+        }
+        // Cancellation ends an AsyncStream normally. Drain the GPU before releasing the exclusive model gate.
+        await session.synchronize()
         try Task.checkCancellation()
-        return MLXSwiftResponseParser.stripThinking(from: response)
+        try MLXGPUAccess.current?.check()
+        await monitor.publish()
+        let cleaned = MLXSwiftResponseParser.stripThinking(from: response)
+        guard completed, !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MLXInterruption.incomplete
+        }
+        return cleaned
     }
 
     /// Minimum available memory (in bytes) required before attempting to load the model.
-    /// The 2-bit 8B model is ~2.3 GB on disk. With the Metal buffer cache capped at
-    /// 32 MB and 4-bit KV quantization, total overhead stays modest. 2.5 GB gives
-    /// the model weights room to load with buffer for inference overhead.
-    private static let minimumAvailableMemory: UInt64 = 2_500_000_000
+    private static func minimumAvailableMemory(for id: String) -> UInt64 {
+        // Allow room for the larger 9B weights and inference buffers.
+        if id == MLXSwiftSettingsKeys.macModelId { return 10_000_000_000 }
+        return id == MLXSwiftSettingsKeys.largeModelId ? 4_000_000_000 : 2_500_000_000
+    }
 
     /// Returns the amount of memory the process can safely use before loading.
     /// On iOS this is the jetsam-limit headroom; on native Mac that
@@ -1106,12 +1134,15 @@ private actor MLXSwiftService {
         #endif
     }
 
-    private func loadContainer() async throws -> ModelContainer {
+    private func loadContainer(modelID modelId: String) async throws -> ModelContainer {
         let diskWriteSignpost = DiskWriteSignposts.begin(.mlxModelLoad)
         defer { DiskWriteSignposts.end(diskWriteSignpost) }
-        let modelId = UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.modelId)
-            ?? MLXSwiftSettingsKeys.defaultModelId
-
+        guard MLXSwiftSettingsKeys.supportedModelId(modelId, forRAM: DeviceCapabilities.totalRAMInGB) == modelId,
+              LocalMLXModels.isComplete(modelId) else {
+            throw SummarizationError.configurationRequired(
+                message: "Choose a downloaded model in On-Device AI settings."
+            )
+        }
         if let modelContainer, loadedModelId == modelId {
             return modelContainer
         }
@@ -1125,9 +1156,10 @@ private actor MLXSwiftService {
         // Check available memory before loading to avoid jetsam (OOM) kills
         let available = Self.availableMemoryForModelLoad()
         AppLog.shared.summarization("[MLXSwift] Available memory before load: \(available / 1_000_000) MB")
-        guard available >= Self.minimumAvailableMemory else {
+        let required = Self.minimumAvailableMemory(for: modelId)
+        guard available >= required else {
             let availableMB = available / 1_000_000
-            let requiredMB = Self.minimumAvailableMemory / 1_000_000
+            let requiredMB = required / 1_000_000
             AppLog.shared.summarization("[MLXSwift] Insufficient memory: \(availableMB) MB available, \(requiredMB) MB required", level: .error)
             throw SummarizationError.configurationRequired(
                 message: "Not enough free memory to load the MLX model. Close other apps and try again. (\(availableMB) MB available, \(requiredMB) MB needed)"
@@ -1135,13 +1167,21 @@ private actor MLXSwiftService {
         }
 
         AppLog.shared.summarization("[MLXSwift] Loading model: \(modelId)")
-        let container = try await loadModelContainer(id: modelId) { progress in
-            if progress.totalUnitCount > 0 {
-                let percent = Int((Double(progress.completedUnitCount) / Double(progress.totalUnitCount)) * 100)
-                AppLog.shared.summarization("[MLXSwift] Model download/load progress: \(percent)%", level: .debug)
+        try MLXGPUAccess.current?.check()
+        let container = try await LocalMLXModels.load(from: LocalMLXModels.directory(modelId))
+
+        try MLXInterruption.checkTemperature()
+        draft = nil
+        #if os(macOS)
+        if modelId == MLXSwiftSettingsKeys.macModelId, BonsaiDraft.requested, BonsaiDraft.isInstalled,
+           Self.availableMemoryForModelLoad() >= 4_000_000_000 {
+            do {
+                draft = try BonsaiDraft.load(from: LocalMLXModels.directory(modelId))
+            } catch {
+                AppLog.shared.summarization("Draft unavailable, using standard decoding: \(error)", level: .error)
             }
         }
-
+        #endif
         modelContainer = container
         loadedModelId = modelId
 
@@ -1164,15 +1204,16 @@ private actor MLXSwiftService {
         return MLXSwiftSettingsKeys.defaultMaxTokens
     }
 
-    /// The generation cap covers the hidden reasoning pass as well as the final
-    /// output. A model that reasons does so whether or not Light thinking asked
-    /// it to, so the allowance follows the model's capability, not the toggle:
-    /// sizing the cap for the answer alone truncates the summary mid-sentence.
-    private var configuredGenerationTokenBudget: Int {
-        if isThinkingModeEnabled {
+    /// Bonsai 2 templates explicitly turn reasoning off unless Light thinking is selected.
+    private func generationBudget(for configuredModelId: String, thinking: Bool) -> Int {
+        if thinking {
+            if MLXSwiftSettingsKeys.bonsai2IDs.contains(configuredModelId) {
+                return max(8_192, configuredMaxTokens)
+            }
             return configuredMaxTokens + Self.thinkingTokenAllowance
         }
 
+        if MLXSwiftSettingsKeys.bonsai2IDs.contains(configuredModelId) { return configuredMaxTokens }
         return SummaryThinkingModelCatalog.completionTokenBudget(
             configured: configuredMaxTokens,
             modelName: configuredModelId,
@@ -1185,58 +1226,15 @@ private actor MLXSwiftService {
             ?? MLXSwiftSettingsKeys.defaultModelId
     }
 
-    private var isThinkingModeEnabled: Bool {
-        guard SummaryThinkingLevel.current == .light else { return false }
+    private func thinkingRequested(for configuredModelId: String) -> Bool {
+        guard draft == nil, SummaryThinkingLevel.current == .light else { return false }
         let profile = SummaryThinkingModelCatalog.profile(modelName: configuredModelId, engine: .mlxSwift)
         guard case .controllable(let transport) = profile.support else { return false }
         return transport == .mlx
     }
-
-    private var configuredContextTokens: Int {
-        if UserDefaults.standard.object(forKey: MLXSwiftSettingsKeys.contextTokens) != nil {
-            return UserDefaults.standard.integer(forKey: MLXSwiftSettingsKeys.contextTokens)
-        }
-        return DeviceCapabilities.onDeviceAIContextSize
-    }
-
-    private var configuredTemperature: Float {
-        if UserDefaults.standard.object(forKey: MLXSwiftSettingsKeys.temperature) != nil {
-            return Float(UserDefaults.standard.double(forKey: MLXSwiftSettingsKeys.temperature))
-        }
-        return Float(MLXSwiftSettingsKeys.defaultTemperature)
-    }
-
-    private var configuredTopK: Int {
-        if UserDefaults.standard.object(forKey: MLXSwiftSettingsKeys.topK) != nil {
-            return UserDefaults.standard.integer(forKey: MLXSwiftSettingsKeys.topK)
-        }
-        return MLXSwiftSettingsKeys.defaultTopK
-    }
-
-    private var configuredTopP: Float {
-        if UserDefaults.standard.object(forKey: MLXSwiftSettingsKeys.topP) != nil {
-            return Float(UserDefaults.standard.double(forKey: MLXSwiftSettingsKeys.topP))
-        }
-        return Float(MLXSwiftSettingsKeys.defaultTopP)
-    }
-
-    private var configuredRepetitionPenalty: Float {
-        if UserDefaults.standard.object(forKey: MLXSwiftSettingsKeys.repetitionPenalty) != nil {
-            return Float(UserDefaults.standard.double(forKey: MLXSwiftSettingsKeys.repetitionPenalty))
-        }
-        return Float(MLXSwiftSettingsKeys.defaultRepetitionPenalty)
-    }
 }
 
 // MARK: Response Types
-
-private struct MLXSwiftStructuredResponse {
-    let summary: String
-    let tasks: [TaskItem]
-    let reminders: [ReminderItem]
-    let titles: [TitleItem]
-    let contentType: ContentType
-}
 
 enum MLXSwiftResponseParser {
     static func parse(
@@ -1277,7 +1275,8 @@ enum MLXSwiftResponseParser {
             ?? cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Extract tasks: bullet lines under "## Tasks"
-        let tasks: [TaskItem] = extractBulletItems(from: sections["tasks"]).map { text in
+        let tasks: [TaskItem] = extractBulletItems(from: sections["tasks"])
+            .filter { MLXActionFilter.valid($0) }.map { text in
             TaskItem(
                 text: text,
                 priority: .medium,
@@ -1288,7 +1287,8 @@ enum MLXSwiftResponseParser {
         }
 
         // Extract reminders: bullet lines under "## Reminders"
-        let reminders: [ReminderItem] = extractBulletItems(from: sections["reminders"]).map { text in
+        let reminders: [ReminderItem] = extractBulletItems(from: sections["reminders"])
+            .filter { MLXActionFilter.valid($0) }.map { text in
             let timeRef = ReminderItem.TimeReference.fromReminderText(text)
             return ReminderItem(
                 text: text,
@@ -1413,8 +1413,9 @@ private struct CompleteResponse: Decodable {
     func toSummaryResult(fallbackText: String) -> SummarizationResult {
         let parsedContentType = ContentType(rawValue: contentType ?? "")
             ?? ContentAnalyzer.classifyContent(fallbackText)
-        let parsedTasks = (tasks ?? []).compactMap { $0.toTaskItem() }
+        let parsedTasks = (tasks ?? []).compactMap { $0.toTaskItem() }.filter { MLXActionFilter.valid($0.text) }
         let parsedReminders = (reminders ?? []).compactMap { $0.toReminderItem() }
+            .filter { MLXActionFilter.valid($0.text) }
         let parsedTitles = (titles ?? []).compactMap { $0.toTitleItem() }
         let trimmedSummary = (summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 

@@ -776,7 +776,15 @@ struct AISettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                CustomSummaryPromptNotice()
+                if currentEngineType == .mlxSwift {
+                    Text("On Device AI aims for about 5% of transcript words for Brief, 10% for Balanced, "
+                         + "and 15% or more for Detailed, including custom prompts. Long recordings use topic "
+                         + "headings. Repetitive recordings may need fewer words.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    CustomSummaryPromptNotice()
+                }
             }
         }
     }
@@ -788,6 +796,12 @@ struct AISettingsView: View {
 
         return AISettingsCard(title: "Summary Thinking", systemImage: "brain", tint: .teal) {
             VStack(alignment: .leading, spacing: 12) {
+                if currentEngineType == .mlxSwift {
+                    Text("On Device AI uses Light thinking only for Comprehensive review while cool, "
+                         + "when the selected model and context allow it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text("Use a short reasoning pass for models that expose a safe thinking control.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)

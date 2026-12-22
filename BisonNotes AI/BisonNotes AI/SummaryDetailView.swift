@@ -40,6 +40,7 @@ struct SummaryDetailView: View {
     @State private var locationAddress: String?
     @ObservedObject private var processingManager = BackgroundProcessingManager.shared
     @State private var isRegenerating = false
+    @State private var regenerationMode = MLXProcessingMode.current
     /// The prompt Regenerate uses, starting from this summary's own.
     @State private var regenerationPromptID: String
     /// A transcript this short is shown as-is, so no prompt would run and the
@@ -1280,6 +1281,14 @@ struct SummaryDetailView: View {
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
 
+                if !transcriptIsShownAsIs,
+                   (UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? AIEngineType.mlxSwift.rawValue)
+                    == AIEngineType.mlxSwift.rawValue {
+                    MLXModePicker(selection: $regenerationMode)
+                        .padding(.horizontal)
+                        .disabled(isRegenerating)
+                }
+
                 if isSummaryPromptBetaEnabled {
                     if transcriptIsShownAsIs {
                         Text("Transcripts of \(SummaryManager.shownAsIsWordLimit) words or fewer are shown as-is, so there's no Summary Prompt to choose.")
@@ -1566,7 +1575,7 @@ struct SummaryDetailView: View {
                     engine: selectedEngine,
                     modelName: selectedModel,
                     replacingSummaryId: oldSummaryId,
-                    promptTemplate: promptTemplate
+                    promptTemplate: promptTemplate, processingMode: regenerationMode
                 )
                 await MainActor.run {
                     regeneratingJobId = jobId

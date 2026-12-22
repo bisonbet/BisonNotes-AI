@@ -1355,7 +1355,7 @@ enum AIEngineType: String, CaseIterable {
         case .googleAIStudio:
             return ["Google AI Studio API Key", "Internet Connection", "Usage Credits"]
         case .mlxSwift:
-            return ["Apple Silicon / 4GB+ RAM", "First-use Model Download (~470 MB+)", "No Internet Required"]
+            return ["Apple Silicon / 4GB+ RAM", "First-use Model Download (~1.21 GB+)", "No Internet Required"]
         case .appleNative:
             return ["Apple Intelligence-supported device", "iOS/iPadOS/macOS/visionOS 26+", "No Internet Required"]
         }

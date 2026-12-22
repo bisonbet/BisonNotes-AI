@@ -3207,7 +3207,7 @@ extension iCloudStorageManager {
         // follow them to their other devices, with the switches that gate them.
         SummaryPromptLibrary.storageKey,
         SummaryPromptLibrary.defaultPromptIDKey
-    ] + BetaFeatures.allStorageKeys
+    ] + MLXSampling.backupKeys + BetaFeatures.allStorageKeys
 
     private static let sensitiveSettingKeyFragments: [String] = [
         "apikey",
@@ -10163,7 +10163,7 @@ extension iCloudStorageManager {
         }
 
         // A model id is only meaningful relative to device RAM and platform.
-        // Restoring an 8GB device's 8B selection onto a 4GB device — or a Mac
+        // Restoring an 8GB device's 9B selection onto a 4GB device — or a Mac
         // backup's 27B onto an iPhone, where it is not even in the catalog —
         // would strand the engine on a model it can never load.
         guard let requestedModelId = rawValue as? String else {

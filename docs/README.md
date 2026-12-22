@@ -1,13 +1,14 @@
 # Documentation index
 
-Reviewed on 2026-10-18 for version 3.0. This index tells apart current
+This index for BisonNotes AI 3.1 distinguishes current
 documentation, engineering records that are still active, and files that have
 been retired. Retiring a plan does not mean its manual or release gates passed;
 the testing and evidence documents below are still authoritative for those.
 
 ## Product documentation
 
-- [Features and usage](features.md): how each feature works in 3.0.
+- [Features and usage](features.md): how each feature works in 3.1.
+- [Version 3.1 Help](https://www.bisonnetworking.com/bisonnotes-ai-v3-1/) covers the changes on this branch.
 - [User guides](user-guide/README.md): one complete guide per app release,
   which in-app Help opens for the installed version, plus the publishing
   process and the website's redirect setup.

@@ -29,6 +29,7 @@ struct BisonNotesAIApp: App {
     @StateObject private var transcriptImportManager = TranscriptImportManager()
     @State private var hasQueuedParakeetStartupRepair = false
     @State private var showUnavailableImportAlert = false
+    @State private var showLegacyBonsaiNotice = false
     @FocusedValue(\.summaryExportAction) private var summaryExportAction
     @FocusedValue(\.transcriptSaveAction) private var transcriptSaveAction
 
@@ -40,7 +41,7 @@ struct BisonNotesAIApp: App {
     #endif
 
     /// Migrates legacy "None" and "Not Configured" AI engine selections to intelligent defaults.
-    /// MLX is the on-device default for any device with 4GB+ RAM; the 1.7B model is used
+    /// MLX is the on-device default for any device with 4GB+ RAM; the 2B model is used
     /// on 4-6GB devices and the 4B model on 6GB+ devices. Below 4GB falls back to Mistral AI.
     private func migrateAIEngineSelection() {
         let aiEngineKey = "SelectedAIEngine"
@@ -590,29 +591,6 @@ struct BisonNotesAIApp: App {
         }
     }
 
-    /// Repairs MLX model selections that are too large for the device. Older
-    /// setup flows wrote the 6GB-only 4B model on any device that cleared the
-    /// 4GB MLX floor, which left 4-6GB devices pointing at a model they cannot
-    /// load and that the model picker hides.
-    private func migrateUnsupportedMLXModelSelection() {
-        let migrationKey = "mlxModelTierRepair_v2.4"
-        let defaults = UserDefaults.standard
-
-        guard !defaults.bool(forKey: migrationKey) else { return }
-        defer { defaults.set(true, forKey: migrationKey) }
-
-        guard let stored = defaults.string(forKey: MLXSwiftSettingsKeys.modelId) else { return }
-        guard let supported = MLXSwiftSettingsKeys.supportedModelId(
-            stored,
-            forRAM: DeviceCapabilities.totalRAMInGB
-        ), supported != stored else {
-            return
-        }
-
-        defaults.set(supported, forKey: MLXSwiftSettingsKeys.modelId)
-        NSLog("✅ Repaired unsupported MLX model selection '\(stored)' → '\(supported)'")
-    }
-
     /// Deletes known legacy GGUF files, retrying on later launches until the
     /// cleanup actually completes.
     private func migrateLegacyLlamaCppModelFiles(defaults: UserDefaults) {
@@ -711,8 +689,8 @@ struct BisonNotesAIApp: App {
         migrateRemovedProviderSelections()
         migrateWhisperKitToParakeet()
         migrateRemovedModels()
+        MLXSwiftSettingsKeys.normalizeStoredModelId(ramGB: DeviceCapabilities.totalRAMInGB)
         migrateGoogleAIStudioModels()
-        migrateUnsupportedMLXModelSelection()
         migrateiCloudSensitiveBackupDefault()
         setupDarwinNotificationObserver()
         ActionButtonLaunchManager.startObservingRecordingRequests()
@@ -852,11 +830,26 @@ struct BisonNotesAIApp: App {
                     appCoordinator.reconcileiCloudIfEnabled(reason: .appLaunch, force: true)
                 }
                 .onOpenURL(perform: handleOpenURL)
+                .onAppear {
+                    guard !UserDefaults.standard.bool(forKey: MLXSwiftSettingsKeys.legacyNoticeShown),
+                          MLXSwiftSettingsKeys.hasInstalledLegacyModels else { return }
+                    showLegacyBonsaiNotice = true
+                }
                 .alert("Import Not Started", isPresented: $showUnavailableImportAlert) {
                     Button("OK", role: .cancel) {}
                 } message: {
                     Text("Library storage is unavailable. After reopening BisonNotes AI and restoring library access, "
                         + "open or share this file again. The original file was not changed.")
+                }
+                .alert("Bonsai Model Update", isPresented: $showLegacyBonsaiNotice) {
+                    Button("OK", role: .cancel) {
+                        UserDefaults.standard.set(true, forKey: MLXSwiftSettingsKeys.legacyNoticeShown)
+                    }
+                } message: {
+                    Text("You can keep using your installed Bonsai models. "
+                        + "Support for these older models will end in a future update. "
+                        + "If you delete one, you won’t be able to download it again. "
+                        + "Choose a new model in On-Device AI settings.")
                 }
                 #if os(iOS)
                 // iOS can kill a backgrounded app without ever sending willTerminate, so

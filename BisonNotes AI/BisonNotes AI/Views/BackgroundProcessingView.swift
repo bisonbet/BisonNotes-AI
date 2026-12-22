@@ -446,6 +446,29 @@ struct StatCard: View {
     }
 }
 
+private struct LocalJobProgress: View {
+    let job: ProcessingJob
+    var showPercentage = false
+    @ObservedObject private var progressStore = BackgroundProcessingManager.shared.mlxProgress
+
+    var body: some View {
+        if BackgroundProcessingManager.shared.currentJob?.id == job.id, let progress = progressStore.value {
+            ProgressView(value: 0.3 + 0.5 * progress.fraction)
+            Text(progress.description)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        } else {
+            ProgressView(value: job.progress)
+                .progressViewStyle(.linear)
+            if showPercentage {
+                Text("\(Int(job.progress * 100))%")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 struct JobCard: View {
     let job: ProcessingJob
     let onTap: () -> Void
@@ -455,7 +478,7 @@ struct JobCard: View {
     @State private var showingCancelConfirmation = false
 
     private var isCancellable: Bool {
-        job.status == .processing || job.status == .queued
+        job.status == .processing || job.status == .queued || job.isPausedLocalSummary
     }
 
     var body: some View {
@@ -482,7 +505,7 @@ struct JobCard: View {
                     Spacer()
 
                     HStack(spacing: 8) {
-                        StatusBadge(status: convertJobStatus(job.status))
+                        LocalJobBadge(job: job)
 
                         if isCancellable {
                             Button(role: .destructive) {
@@ -501,8 +524,7 @@ struct JobCard: View {
 
                 // Progress bar
                 if job.status == .processing {
-                    ProgressView(value: job.progress)
-                        .progressViewStyle(LinearProgressViewStyle())
+                    LocalJobProgress(job: job)
                 }
 
                 // Time information
@@ -547,9 +569,10 @@ struct JobCard: View {
 
                 // Error message if failed
                 if case .failed(let error) = job.status {
-                    Text("Error: \(error)")
+                    let message = job.pauseMessage ?? "Error: \(error)"
+                    Text(job.stoppedForHeat ? "Paused for cooling. Tap for resume options." : message)
                         .font(.caption)
-                        .foregroundColor(.red)
+                        .foregroundColor(job.isPausedLocalSummary ? .orange : .red)
                         .lineLimit(2)
                 }
 
@@ -602,6 +625,20 @@ struct JobCard: View {
     }
 }
 
+private struct LocalJobBadge: View {
+    let job: ProcessingJob
+
+    var body: some View {
+        if job.isPausedLocalSummary {
+            Label("Paused", systemImage: job.stoppedForHeat ? "thermometer.medium" : "pause.circle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        } else {
+            StatusBadge(status: convertJobStatus(job.status))
+        }
+    }
+}
+
 struct StatusBadge: View {
     let status: ProcessingStatus
 
@@ -639,7 +676,16 @@ struct StatusBadge: View {
 }
 
 struct JobDetailView: View {
-    let job: ProcessingJob
+    private let originalJob: ProcessingJob
+
+    init(job: ProcessingJob) {
+        originalJob = job
+    }
+
+    private var job: ProcessingJob {
+        processingManager.activeJobs.first { $0.id == originalJob.id } ?? originalJob
+    }
+
     @ObservedObject private var processingManager = BackgroundProcessingManager.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.nativeMacPresentationContext) private var presentationContext
@@ -683,7 +729,7 @@ struct JobDetailView: View {
                             .font(.headline)
 
                         HStack {
-                            StatusBadge(status: convertJobStatus(job.status))
+                            LocalJobBadge(job: job)
                             Spacer()
                         }
 
@@ -693,12 +739,7 @@ struct JobDetailView: View {
                                     .font(.subheadline)
                                     .fontWeight(.medium)
 
-                                ProgressView(value: job.progress)
-                                    .progressViewStyle(LinearProgressViewStyle())
-
-                                Text("\(Int(job.progress * 100))%")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                LocalJobProgress(job: job, showPercentage: true)
                             }
                         }
                     }
@@ -795,12 +836,13 @@ struct JobDetailView: View {
                     // Error details
                     if case .failed(let error) = job.status {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Error Details")
+                            let heading = job.isPausedLocalSummary ? "Summary paused" : "Error Details"
+                            Text(job.stoppedForHeat ? "Paused for cooling" : heading)
                                 .font(.headline)
 
-                            Text(error)
+                            Text(job.pauseMessage ?? error)
                                 .font(.body)
-                                .foregroundColor(.red)
+                                .foregroundColor(job.isPausedLocalSummary ? .orange : .red)
                                 .padding()
                                 .background(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -830,8 +872,12 @@ struct JobDetailView: View {
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
 
+                    if job.canRetryLocalSummary {
+                        LocalSummaryRetryView(jobID: job.id)
+                    }
+
                     // Cancel button for active/queued jobs
-                    if job.status == .processing || job.status == .queued {
+                    if job.status == .processing || job.status == .queued || job.isPausedLocalSummary {
                         Button(role: .destructive) {
                             showingCancelConfirmation = true
                         } label: {
