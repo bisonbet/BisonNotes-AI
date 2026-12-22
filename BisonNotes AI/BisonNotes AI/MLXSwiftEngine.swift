@@ -1032,7 +1032,7 @@ private actor MLXSwiftService {
             modelID: modelID, thinking: pass.thinking, defaults: speculation == nil ? .standard : nil
         )
         let parameters = GenerateParameters(
-            maxTokens: generationBudget(for: modelID, thinking: pass.thinking),
+            maxTokens: pass.tokenLimit ?? generationBudget(for: modelID, thinking: pass.thinking),
             maxKVSize: MLXSwiftSettingsKeys.contextSize(for: modelID, thinking: pass.thinking),
             kvBits: 4,
             kvGroupSize: 64,
@@ -1066,6 +1066,7 @@ private actor MLXSwiftService {
     ) async throws -> String {
         var response = ""
         var completed = false
+        var truncated = false
         do {
             try MLXGPUAccess.current?.check()
             for try await event in session.observe(to: prompt, using: MLXTokenCounter(monitor: monitor)) {
@@ -1077,6 +1078,7 @@ private actor MLXSwiftService {
                     continue
                 case .info(let info):
                     completed = info.stopReason == .stop
+                    truncated = info.stopReason == .length
                     AppLog.shared.summarization(
                         "[MLX] \(pass.title), thinking=\(pass.thinking), \(info.generationTokenCount) tokens, "
                         + "\(info.tokensPerSecond) tokens/s, stop=\(info.stopReason)"
@@ -1087,6 +1089,8 @@ private actor MLXSwiftService {
             }
         } catch {
             await session.synchronize()
+            try Task.checkCancellation()
+            if monitor.isRepeating { throw MLXStageFailure.Reason.repetition }
             throw error
         }
         // Cancellation ends an AsyncStream normally. Drain the GPU before releasing the exclusive model gate.
@@ -1094,11 +1098,9 @@ private actor MLXSwiftService {
         try Task.checkCancellation()
         try MLXGPUAccess.current?.check()
         await monitor.publish()
-        let cleaned = MLXSwiftResponseParser.stripThinking(from: response)
-        guard completed, !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw MLXInterruption.incomplete
-        }
-        return cleaned
+        return try MLXStageFailure.validatedResponse(
+            response, repeating: monitor.isRepeating, truncated: truncated, completed: completed
+        )
     }
 
     /// Minimum available memory (in bytes) required before attempting to load the model.

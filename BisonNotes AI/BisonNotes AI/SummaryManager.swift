@@ -723,7 +723,7 @@ class SummaryManager: ObservableObject {
         if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
             throw CancellationError()
         }
-        if error is MLXInterruption { throw error }
+        if error is MLXInterruption || error is MLXStageFailure { throw error }
     }
 
     private func generateEnhancedSummaryInTemplateScope(

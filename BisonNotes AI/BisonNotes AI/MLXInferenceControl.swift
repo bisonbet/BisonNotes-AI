@@ -1,6 +1,9 @@
 import Combine
 import Foundation
 import os
+#if canImport(MLX)
+import MLX
+#endif
 
 enum MLXInterruption: String, LocalizedError {
     case foregroundRequired = "Summary paused. Reopen BisonNotes and retry to continue from saved progress."
@@ -45,10 +48,14 @@ extension ProcessingJob {
         return "Background GPU access is unavailable. Keep BisonNotes open to continue."
     }
 
+    var offersSectioned: Bool {
+        canRetryLocalSummary && status.errorMessage?.hasSuffix(MLXStageFailure.fallback) == true
+    }
+
     var canRetryLocalSummary: Bool {
         guard type.isSummarization, type.engineName == AIEngineType.mlxSwift.rawValue else { return false }
         guard case .failed(let reason) = status else { return false }
-        return MLXInterruption(rawValue: reason) != nil
+        return MLXInterruption(rawValue: reason) != nil || reason.hasPrefix(MLXStageFailure.prefix)
     }
 }
 
@@ -92,11 +99,13 @@ struct MLXProgress: Sendable {
     let elapsed: Int
     let thinking: Bool
     let fraction: Double
+    var tokenLimit: Int?
 
     var description: String {
         let rate = String(format: "%.1f", tokensPerSecond)
         let time = String(format: "%d:%02d", elapsed / 60, elapsed % 60)
-        let activity = tokens == 0 ? "Preparing" : "\(tokens) tokens · \(rate) tokens/s"
+        let count = tokenLimit.map { "\(tokens)/\($0)" } ?? String(tokens)
+        let activity = tokens == 0 ? "Preparing" : "\(count) tokens · \(rate) tokens/s"
         return "\(model) · \(stage)\n\(activity) · \(time)" + (thinking ? " · Thinking enabled" : "")
     }
 }
@@ -108,6 +117,8 @@ struct MLXPass: Sendable {
 
     var stage: String?
     var structured = false
+    var tokenLimit: Int?
+    var mode: MLXProcessingMode?
 
     var title: String {
         if let stage { return stage }
@@ -117,45 +128,6 @@ struct MLXPass: Sendable {
 
     var fraction: Double {
         Double(part - 1) / Double(total == 1 ? 1 : total + 1)
-    }
-}
-
-enum MLXTranscriptSplitter {
-    /// Spread words evenly, then use token-aware subdivision only where necessary.
-    static func sections(_ text: String, words: Int, limit: Int, count: (String) -> Int) -> [String] {
-        let tokens = text.split(whereSeparator: { $0.isWhitespace })
-        let total = max(1, (tokens.count + words - 1) / words)
-        var start = text.startIndex
-        var output: [String] = []
-        for part in 1...total {
-            var end = text.endIndex
-            if part < total {
-                let index = tokens.count * part / total
-                let range = max(0, index - 40)..<min(tokens.count - 1, index + 40)
-                let sentence = range.filter { tokens[$0].last.map { ".!?。！？".contains($0) } == true }
-                    .min { abs($0 - index) < abs($1 - index) }
-                end = tokens[sentence.map { $0 + 1 } ?? index].startIndex
-            }
-            output += split(String(text[start..<end]), limit: limit, count: count)
-            start = end
-        }
-        return output
-    }
-
-    /// Prefer a nearby sentence ending. Keep every character, including whitespace,
-    /// when splitting unpunctuated or multilingual transcripts.
-    static func split(
-        _ text: String, limit: Int, wordLimit: Int = .max, count: (String) -> Int
-    ) -> [String] {
-        guard text.count > 1, MLXNarrative.count(text) > wordLimit || count(text) > limit else { return [text] }
-        let middle = text.index(text.startIndex, offsetBy: text.count / 2)
-        let end = text.index(middle, offsetBy: min(240, text[middle...].count / 4))
-        let window = text[middle..<end]
-        let boundary = window.indices.first { index in
-            text[index].isWhitespace && ".!?。！？".contains(text[text.index(before: index)])
-        } ?? window.firstIndex(where: { $0.isWhitespace }) ?? middle
-        return split(String(text[..<boundary]), limit: limit, wordLimit: wordLimit, count: count)
-            + split(String(text[boundary...]), limit: limit, wordLimit: wordLimit, count: count)
     }
 }
 
@@ -169,6 +141,7 @@ final class MLXRunMonitor: Sendable {
         var firstToken: ContinuousClock.Instant?
         var tokens = 0
         var warm = false
+        var repeating = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -194,13 +167,16 @@ final class MLXRunMonitor: Sendable {
         state.withLock { value in
             value = State(pass: pass, warm: value.warm)
         }
-        await publish()
+        await publish(log: true)
     }
 
-    func token() {
+    var isRepeating: Bool { state.withLock { $0.repeating } }
+
+    func token(repeating: Bool = false) {
         state.withLock { value in
             let now = ContinuousClock.now
             value.tokens += 1
+            value.repeating = repeating
             value.firstToken = value.firstToken ?? now
             value.lastToken = now
         }
@@ -212,7 +188,7 @@ final class MLXRunMonitor: Sendable {
         return elapsed >= .seconds(180) ? .stalled : nil
     }
 
-    func publish() async {
+    func publish(log: Bool = false) async {
         let value = state.withLock { $0 }
         let duration = value.firstToken?.duration(to: value.lastToken ?? .now).components
         let seconds = duration.map { Double($0.seconds) + Double($0.attoseconds) / 1e18 } ?? 0
@@ -220,8 +196,19 @@ final class MLXRunMonitor: Sendable {
             model: model, stage: value.pass.title, tokens: value.tokens,
             tokensPerSecond: seconds > 0 ? Double(value.tokens - 1) / seconds : 0,
             elapsed: Int(started.duration(to: .now).components.seconds),
-            thinking: value.pass.thinking, fraction: value.pass.fraction
+            thinking: value.pass.thinking, fraction: value.pass.fraction, tokenLimit: value.pass.tokenLimit
         )
+        if log {
+            let rate = String(format: "%.1f", progress.tokensPerSecond)
+            let limit = value.pass.tokenLimit.map(String.init) ?? "?"
+            var line = "[MLX] \(model), \(progress.stage), \(value.tokens)/\(limit) tokens, \(rate) tokens/s"
+            line += ", \(progress.elapsed)s elapsed, thermal=\(temperature().rawValue), thinking=\(progress.thinking)"
+            #if canImport(MLX) && !targetEnvironment(simulator)
+            let memory = Memory.snapshot()
+            line += ", active=\(memory.activeMemory / 1_048_576)MB, cache=\(memory.cacheMemory / 1_048_576)MB"
+            #endif
+            AppLog.shared.summarization(line, level: .default)
+        }
         await MLXSummaryJob.current?.report(progress)
     }
 
@@ -239,6 +226,7 @@ final class MLXRunMonitor: Sendable {
 
     private func watch() async throws -> SummarizationResult {
         var previous: ProcessInfo.ThermalState?
+        var nextLog = ContinuousClock.now.advanced(by: .seconds(15))
         while true {
             try Task.checkCancellation()
             let thermal = temperature()
@@ -253,8 +241,16 @@ final class MLXRunMonitor: Sendable {
             try MLXInterruption.checkTemperature(thermal)
             if let error = Self.timeout(
                 elapsed: value.started.duration(to: .now), idle: value.lastToken?.duration(to: .now)
-            ) { throw error }
-            await publish()
+            ) {
+                if let mode = value.pass.mode {
+                    throw MLXStageFailure(stage: value.pass.title,
+                                          reason: error == .stalled ? .stalled : .timeout, mode: mode)
+                }
+                throw error
+            }
+            let due = ContinuousClock.now >= nextLog
+            if due { nextLog = ContinuousClock.now.advanced(by: .seconds(15)) }
+            await publish(log: due)
             try await Task.sleep(for: .seconds(1))
         }
     }
@@ -287,6 +283,7 @@ struct MLXTokenCounter: GenerationTransformer {
 
     struct Handler: TokenLoopHandler {
         var base: TextToolTokenLoopHandler
+        var guardrail = MLXRepetitionGuard()
         let monitor: MLXRunMonitor
         var additionalStopTokenIDs: Set<Int> { base.additionalStopTokenIDs }
         var receivesStopTokens: Bool { base.receivesStopTokens }
@@ -296,7 +293,9 @@ struct MLXTokenCounter: GenerationTransformer {
             _ token: Int, logProbabilities: DeferredTokenLogProbabilities?, emit: (sending Generation) -> Bool
         ) -> TokenLoopDisposition {
             if Task.isCancelled || MLXGPUAccess.current?.interruption != nil { return .cancelled }
-            monitor.token()
+            let repeating = guardrail.repeats(token)
+            monitor.token(repeating: repeating)
+            if repeating { return .cancelled }
             return base.onToken(token, logProbabilities: logProbabilities, emit: emit)
         }
 

@@ -19,8 +19,14 @@ struct LocalSummaryRetryView: View {
             }
             Text("Retry with the selected local model. Matching completed parts will be reused.")
                 .font(.subheadline)
-            Button("Retry Without Thinking") { retry(withoutThinking: true) }
-                .buttonStyle(.borderedProminent)
+            let job = manager.activeJobs.first { $0.id == jobID }
+            if job?.offersSectioned == true {
+                Button("Continue in Sectioned Mode") { retry(withoutThinking: true, sectioned: true) }
+                    .buttonStyle(.borderedProminent)
+            } else if job?.status.errorMessage?.hasPrefix(MLXStageFailure.prefix) != true {
+                Button("Retry Without Thinking") { retry(withoutThinking: true) }
+                    .buttonStyle(.borderedProminent)
+            }
             Button("Retry With Current Settings") { retry(withoutThinking: false) }
             if let retryError {
                 Text(retryError).foregroundStyle(.orange)
@@ -28,12 +34,12 @@ struct LocalSummaryRetryView: View {
         }
     }
 
-    private func retry(withoutThinking: Bool) {
+    private func retry(withoutThinking: Bool, sectioned: Bool = false) {
         retryError = nil
         Task {
             do {
                 try await BackgroundProcessingManager.shared.retryLocalSummary(
-                    id: jobID, withoutThinking: withoutThinking
+                    id: jobID, withoutThinking: withoutThinking, sectioned: sectioned
                 )
             } catch {
                 retryError = error.localizedDescription

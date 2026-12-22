@@ -1080,7 +1080,9 @@ class BackgroundProcessingManager: ObservableObject {
         }
     }
 
-    func retryLocalSummary(id: UUID, withoutThinking: Bool, automatic: Bool = false) async throws {
+    func retryLocalSummary(
+        id: UUID, withoutThinking: Bool, automatic: Bool = false, sectioned: Bool = false
+    ) async throws {
         try requireLoadedJobStore()
         try MLXInterruption.checkTemperature()
         guard let job = activeJobs.first(where: { $0.id == id }), job.canRetryLocalSummary,
@@ -1094,7 +1096,11 @@ class BackgroundProcessingManager: ObservableObject {
         guard activeJobs.filter({ $0.status == .queued }).count < 20 else {
             throw BackgroundProcessingError.queueFull
         }
+        guard !sectioned || job.offersSectioned else { throw BackgroundProcessingError.jobNotFound }
         try await updateJob(job.withStatus(.queued).withProgress(0))
+        if sectioned {
+            UserDefaults.standard.set(MLXProcessingMode.sectioned.rawValue, forKey: MLXProcessingMode.jobKey(id))
+        }
         setCoolingResume(id, enabled: false)
         MLXSummaryJob.setSkipThinking(withoutThinking, for: id)
         await processNextJob(userAction: automatic ? nil : id)
@@ -1512,6 +1518,18 @@ class BackgroundProcessingManager: ObservableObject {
                 await performCleanupTasks(for: processingJob)
                 await updateFileMetadata(for: processingJob)
 
+            } catch let failure as MLXStageFailure {
+                cancellationReason = nil
+                if let latest = activeJobs.first(where: { $0.id == nextJob.id }), latest.status == .processing {
+                    do {
+                        let message = failure.localizedDescription
+                        try await updateJob(latest.withStatus(.failed(message)))
+                        AppLog.shared.summarization("[MLX] " + message, level: .error)
+                        await sendNotification(title: "Local Summary Stopped", body: message)
+                    } catch {
+                        jobLoadError = "Could not save the stopped summary job. \(error.localizedDescription)"
+                    }
+                }
             } catch let interruption as MLXInterruption {
                 cancellationReason = nil
                 if let latest = activeJobs.first(where: { $0.id == nextJob.id }), latest.status == .processing {

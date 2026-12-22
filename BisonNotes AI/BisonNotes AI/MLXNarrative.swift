@@ -59,6 +59,21 @@ struct MLXNarrative {
         """
     }
 
+    func revision(for body: String) -> String? {
+        let actual = Self.bodyWords(body)
+        guard words >= 300, actual * 10 < minimum * 9 else { return nil }
+        return """
+        The previous draft had only \(actual) narrative words. Aim for \(minimum) or more.
+        Revisit the source for missing examples, reasons, decisions and changes. Keep the requested format.
+        Where the source has too little information, stay concise. Never add filler or speculate.
+        """
+    }
+
+    func prefers(_ candidate: String, over original: String) -> Bool {
+        let length = Self.bodyWords(candidate)
+        return length > Self.bodyWords(original) && length <= minimum * 2
+    }
+
     private var lengthGuidance: String {
         guard words >= 300 else { return "Keep this short excerpt proportionate." }
         let size = "For \(words) source words, aim for \(minimum) narrative words"
@@ -110,5 +125,50 @@ extension MLXNarrative {
                 .joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: "."))
             return !normalized.isEmpty && seen.insert(normalized).inserted
         }
+    }
+}
+
+enum MLXTranscriptSplitter {
+    /// Spread words evenly, then use token-aware subdivision only where necessary.
+    static func sections(_ text: String, words: Int, limit: Int, count: (String) -> Int) -> [String] {
+        let tokens = text.split(whereSeparator: { $0.isWhitespace })
+        let total = max(1, (tokens.count + words - 1) / words)
+        var start = text.startIndex
+        var output: [String] = []
+        for part in 1...total {
+            var end = text.endIndex
+            if part < total {
+                let index = tokens.count * part / total
+                let range = max(0, index - 40)..<min(tokens.count - 1, index + 40)
+                let sentence = range.filter { tokens[$0].last.map { ".!?。！？".contains($0) } == true }
+                    .min { abs($0 - index) < abs($1 - index) }
+                end = tokens[sentence.map { $0 + 1 } ?? index].startIndex
+            }
+            output += split(String(text[start..<end]), limit: limit, count: count)
+            start = end
+        }
+        return output
+    }
+
+    /// Prefer a nearby sentence ending. Keep every character, including whitespace,
+    /// when splitting unpunctuated or multilingual transcripts.
+    static func split(
+        _ text: String, limit: Int, wordLimit: Int = .max, count: (String) -> Int
+    ) -> [String] {
+        guard text.count > 1, MLXNarrative.count(text) > wordLimit || count(text) > limit else { return [text] }
+        guard let (left, right) = halves(text) else { return [text] }
+        return split(left, limit: limit, wordLimit: wordLimit, count: count)
+            + split(right, limit: limit, wordLimit: wordLimit, count: count)
+    }
+
+    static func halves(_ text: String) -> (String, String)? {
+        guard text.count > 1 else { return nil }
+        let middle = text.index(text.startIndex, offsetBy: text.count / 2)
+        let end = text.index(middle, offsetBy: min(240, text[middle...].count / 4))
+        let window = text[middle..<end]
+        let boundary = window.indices.first { index in
+            text[index].isWhitespace && ".!?。！？".contains(text[text.index(before: index)])
+        } ?? window.firstIndex(where: { $0.isWhitespace }) ?? middle
+        return (String(text[..<boundary]), String(text[boundary...]))
     }
 }

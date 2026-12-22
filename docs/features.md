@@ -160,13 +160,21 @@ the [Mistral AI free setup guide](mistral-free-setup.md).
   transcript words for Brief, 10% for Balanced, and 15% or more for Detailed.
   These targets apply to personal and custom prompts too. Long recordings are
   written in topic sections and joined in order to preserve supporting detail.
-  Sparse or repetitive material may yield shorter summaries.
+  Sectioned and Comprehensive can make one more attempt when a section is
+  substantially short, keeping the original if the revision fails. Sparse or
+  repetitive material may yield shorter summaries.
 - **Processing Mode** in On Device AI settings controls how the transcript is read.
   **Quick** uses large excerpts and aims for speed. **Sectioned** (iPhone and
   iPad default) writes detailed sections with a small overlap. **Comprehensive**
   (Mac default) builds running conversation notes and reviews long summaries for
   contradictions and repetition. It takes longer and can warm the device.
   Regenerate lets you override the mode for one recording.
+- **If Comprehensive stops**, the error identifies the stage. BisonNotes tries
+  smaller excerpts when mapping or action extraction runs out of space or
+  repeats itself. Choose **Continue in Sectioned Mode** in the regeneration
+  alert or in Background Processing to skip the conversation map and final
+  editorial review. This applies only to that job. Completed passes with the
+  same model, instructions and input can be reused.
 - Every mode checks tasks and reminders against transcript quotes and reviews
   them for cancellations and duplicates. Review the results before adding them.
 - **Thinking** stays off for Quick and Sectioned. Comprehensive can use Light
