@@ -955,12 +955,7 @@ class BackgroundProcessingManager: ObservableObject {
             return false
         }
         for existingJob in terminalJobs {
-            guard let jobEntry = try coreDataManager.fetchProcessingJob(id: existingJob.id) else {
-                activeJobs.removeAll { $0.id == existingJob.id }
-                continue
-            }
-            try coreDataManager.deleteProcessingJob(jobEntry)
-            activeJobs.removeAll { $0.id == existingJob.id }
+            try removeSupersededJob(id: existingJob.id)
         }
 
         try await addJob(job)
@@ -1115,6 +1110,18 @@ class BackgroundProcessingManager: ObservableObject {
         activeJobs.append(job)
     }
 
+    /// A failed lookup or deletion must leave the job and its recovery notice intact.
+    func removeSupersededJob(id: UUID) throws {
+        if let entry = try coreDataManager.fetchProcessingJob(id: id) {
+            try coreDataManager.deleteProcessingJob(entry)
+        }
+        activeJobs.removeAll { $0.id == id }
+        if isRecoveryJob(id) {
+            removeRecoveryIssues(for: [id])
+            AppLog.shared.backgroundProcessing("job_recovery_cleared id=\(id.uuidString) reason=replaced")
+        }
+    }
+
     private func addTranscriptionJob(_ job: ProcessingJob) async throws {
         // For transcription jobs, we want to allow reruns by replacing existing completed/failed jobs
         let existingJobs = activeJobs.filter { existingJob in
@@ -1126,12 +1133,7 @@ class BackgroundProcessingManager: ObservableObject {
         for existingJob in existingJobs {
             AppLog.shared.backgroundProcessing("Removing existing transcription job to allow rerun")
 
-            // Delete durably before dropping the in-memory representation.
-            // A failed lookup/save leaves the prior job available for retry.
-            if let jobEntry = try coreDataManager.fetchProcessingJob(id: existingJob.id) {
-                try coreDataManager.deleteProcessingJob(jobEntry)
-            }
-            activeJobs.removeAll { $0.id == existingJob.id }
+            try removeSupersededJob(id: existingJob.id)
         }
 
         // `createProcessingJob` writes the canonical queued state. Keep the
@@ -2728,8 +2730,10 @@ class BackgroundProcessingManager: ObservableObject {
                 let reason = "The previous processing attempt ended without a verified completion. "
                     + "Review retained output before starting a new attempt."
                 appendRecovery(
-                    for: jobEntry, rawStatus: jobEntry.status, reason: reason,
-                    restoredStatus: .failed(reason), restoredJobs: &restoredJobs,
+                    for: jobEntry,
+                    cause: jobEntry.status == "Processing" ? .processing : .interrupted,
+                    reason: reason,
+                    restoredJobs: &restoredJobs,
                     restoredIssues: &restoredIssues, quarantineFailures: &quarantineFailures
                 )
                 continue
@@ -2737,9 +2741,8 @@ class BackgroundProcessingManager: ObservableObject {
             if let requiredFieldFailure = requiredJobFieldFailure(for: jobEntry) {
                 appendRecovery(
                     for: jobEntry,
-                    rawStatus: jobEntry.status,
+                    cause: .invalidFields,
                     reason: JobRecoveryIssueMessage.invalidJob(requiredFieldFailure),
-                    restoredStatus: .failed(JobRecoveryIssueMessage.invalidJob(requiredFieldFailure)),
                     restoredJobs: &restoredJobs,
                     restoredIssues: &restoredIssues,
                     quarantineFailures: &quarantineFailures
@@ -2754,9 +2757,8 @@ class BackgroundProcessingManager: ObservableObject {
                     let reason = JobRecoveryIssueMessage.invalidJob("the persisted recovery marker is corrupt")
                     appendRecovery(
                         for: jobEntry,
-                        rawStatus: jobEntry.status,
+                        cause: .corruptMarker,
                         reason: reason,
-                        restoredStatus: .failed(reason),
                         restoredJobs: &restoredJobs,
                         restoredIssues: &restoredIssues,
                         quarantineFailures: &quarantineFailures
@@ -2769,9 +2771,8 @@ class BackgroundProcessingManager: ObservableObject {
                 } else {
                     appendRecovery(
                         for: jobEntry,
-                        rawStatus: jobEntry.status,
+                        cause: .restorationFailed,
                         reason: JobRecoveryIssueMessage.invalidJob("one or more required fields could not be restored"),
-                        restoredStatus: .failed("Recovery required"),
                         restoredJobs: &restoredJobs,
                         restoredIssues: &restoredIssues,
                         quarantineFailures: &quarantineFailures
@@ -2781,9 +2782,8 @@ class BackgroundProcessingManager: ObservableObject {
                 let reason = JobRecoveryIssueMessage.unsupportedStatus(rawStatus)
                 appendRecovery(
                     for: jobEntry,
-                    rawStatus: rawStatus,
+                    cause: .unsupportedStatus,
                     reason: reason,
-                    restoredStatus: .failed(reason),
                     restoredJobs: &restoredJobs,
                     restoredIssues: &restoredIssues,
                     quarantineFailures: &quarantineFailures
@@ -2800,21 +2800,31 @@ class BackgroundProcessingManager: ObservableObject {
         }
     }
 
+    // Only log known categories. Persisted statuses can contain arbitrary text.
+    private enum RecoveryCause: String {
+        case processing, interrupted, invalidFields, corruptMarker, restorationFailed, unsupportedStatus
+    }
+
     private func appendRecovery(
         for jobEntry: ProcessingJobEntry,
-        rawStatus: String?,
+        cause: RecoveryCause,
         reason: String,
-        restoredStatus: JobProcessingStatus,
         restoredJobs: inout [ProcessingJob],
         restoredIssues: inout [JobRecoveryIssue],
         quarantineFailures: inout [String]
     ) {
         let issueID = jobEntry.id
+        let rawStatus = jobEntry.status
+        let event = "job_quarantined id=\(issueID?.uuidString ?? "without identity")"
         do {
             try coreDataManager.quarantineProcessingJob(
                 jobEntry,
                 rawStatus: rawStatus,
                 reason: reason
+            )
+            AppLog.shared.backgroundProcessing(
+                "\(event) outcome=durable reason=\(cause.rawValue)",
+                level: .error
             )
             restoredIssues.append(JobRecoveryIssue(
                 jobID: issueID,
@@ -2823,7 +2833,7 @@ class BackgroundProcessingManager: ObservableObject {
                 message: reason,
                 isDurablyQuarantined: true
             ))
-            if let job = convertToProcessingJob(from: jobEntry, status: restoredStatus) {
+            if let job = convertToProcessingJob(from: jobEntry, status: .failed(reason)) {
                 restoredJobs.append(job)
             }
         } catch {
@@ -2838,8 +2848,8 @@ class BackgroundProcessingManager: ObservableObject {
                 "job \(issueID?.uuidString ?? "without identity"): \(error.localizedDescription)"
             )
             AppLog.shared.backgroundProcessing(
-                "job_quarantined id=\(issueID?.uuidString ?? "without identity") outcome=failed "
-                    + "cause=\(error.localizedDescription)",
+                "\(event) outcome=failed reason=\(cause.rawValue) "
+                    + "errorDomain=\((error as NSError).domain) errorCode=\((error as NSError).code)",
                 level: .error
             )
         }
