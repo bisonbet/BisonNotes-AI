@@ -93,7 +93,7 @@ class MistralAISummarizationService {
             temperature: 0.1,
             maxTokens: metadataTokenBudget,
             responseFormat: nil,
-            reasoningEffort: nil
+            reasoningEffort: thinkingOptions.reasoningEffort
         )
 
         let choice = try await requestCompletion(request)
@@ -116,7 +116,7 @@ class MistralAISummarizationService {
             temperature: 0.1,
             maxTokens: metadataTokenBudget,
             responseFormat: nil,
-            reasoningEffort: nil
+            reasoningEffort: thinkingOptions.reasoningEffort
         )
 
         let choice = try await requestCompletion(request)

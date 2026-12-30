@@ -14,8 +14,7 @@ class MistralAIEngine: SummarizationEngine, ConnectionTestable {
     var description: String { "Advanced summarization using Mistral AI's optimized models." }
     let version: String = "1.0"
     var metadataName: String {
-        let modelId = UserDefaults.standard.string(forKey: "mistralModel") ?? MistralAIModel.mistralMedium2508.rawValue
-        return MistralAIModel(rawValue: modelId)?.displayName ?? modelId
+        return MistralAIModel.current().displayName
     }
 
     private var service: MistralAISummarizationService?
@@ -247,7 +246,7 @@ class MistralAIEngine: SummarizationEngine, ConnectionTestable {
     /// preventing unnecessary service recreation and ensuring thread-safe access to latest settings.
     private func updateConfiguration() {
         let apiKey = KeychainSecretStore.shared.string(forKey: KeychainSecretStore.mistralAPIKey) ?? ""
-        let modelId = UserDefaults.standard.string(forKey: "mistralModel") ?? MistralAIModel.mistralMedium2508.rawValue
+        let model = MistralAIModel.current()
         let baseURL = UserDefaults.standard.string(forKey: "mistralBaseURL") ?? "https://api.mistral.ai/v1"
         let temperature = UserDefaults.standard.double(forKey: "mistralTemperature")
         let maxTokens = UserDefaults.standard.integer(forKey: "mistralMaxTokens")
@@ -271,13 +270,12 @@ class MistralAIEngine: SummarizationEngine, ConnectionTestable {
             }
         }
 
-        let model = MistralAIModel(rawValue: modelId) ?? .mistralMedium2508
         let newConfig = MistralAIConfig(
             apiKey: apiKey,
             model: model,
             baseURL: baseURL,
             temperature: temperature > 0 ? temperature : 0.1,
-            maxTokens: maxTokens > 0 ? maxTokens : model.maxTokens,
+            maxTokens: maxTokens > 0 ? maxTokens : MistralAIConfig.default.maxTokens,
             timeout: SummarizationTimeouts.current(),
             supportsJsonResponseFormat: supportsJsonResponseFormat
         )
@@ -289,7 +287,10 @@ class MistralAIEngine: SummarizationEngine, ConnectionTestable {
             service = MistralAISummarizationService(config: newConfig)
 
             if PerformanceOptimizer.shouldLogEngineInitialization() {
-                AppLogger.shared.verbose("Updated Mistral AI configuration - Model: \(modelId), BaseURL: \(baseURL), JSON Format: \(supportsJsonResponseFormat)", category: "MistralAIEngine")
+                AppLogger.shared.verbose(
+                    "Updated Mistral model \(model.rawValue), JSON format: \(supportsJsonResponseFormat)",
+                    category: "MistralAIEngine"
+                )
             }
         }
     }

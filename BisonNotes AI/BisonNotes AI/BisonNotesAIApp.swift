@@ -493,55 +493,6 @@ struct BisonNotesAIApp: App {
         UserDefaults.standard.set(true, forKey: migrationKey)
     }
 
-    /// Migrates removed Google AI Studio and on-device models to current defaults.
-    /// This keeps existing installations from retaining invalid model selections.
-    private func migrateRemovedModels() {
-        let migrationKey = "removedModelsMigrated_v1.8"
-
-        guard !UserDefaults.standard.bool(forKey: migrationKey) else {
-            return
-        }
-
-        // Google AI Studio: gemini-2.5-flash, gemini-2.5-flash-lite, gemini-3-pro-preview removed
-        let googleKey = "googleAIStudioModel"
-        if let storedModel = UserDefaults.standard.string(forKey: googleKey) {
-            let removedGoogleModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-pro-preview"]
-            if removedGoogleModels.contains(storedModel) {
-                let newDefault = "gemini-3-flash-preview"
-                UserDefaults.standard.set(newDefault, forKey: googleKey)
-                NSLog("✅ Google AI Studio model migrated from '\(storedModel)' to '\(newDefault)'")
-            }
-        }
-
-        UserDefaults.standard.set(true, forKey: migrationKey)
-    }
-
-    /// Migrates persisted Google AI Studio selections to the current model IDs.
-    /// This is separate from the older removed-model migration so existing users
-    /// who already completed that migration also receive the updated model names.
-    private func migrateGoogleAIStudioModels() {
-        let migrationKey = "googleAIStudioModelNamesMigrated_v1"
-        let defaults = UserDefaults.standard
-
-        guard !defaults.bool(forKey: migrationKey) else {
-            return
-        }
-
-        let replacements = [
-            "gemini-3-flash-preview": "gemini-3.7-flash",
-            "gemini-3.1-flash-lite-preview": "gemini-3.5-flash-lite"
-        ]
-        let googleKey = "googleAIStudioModel"
-
-        if let storedModel = defaults.string(forKey: googleKey),
-           let replacement = replacements[storedModel] {
-            defaults.set(replacement, forKey: googleKey)
-            NSLog("✅ Google AI Studio model migrated from '\(storedModel)' to '\(replacement)'")
-        }
-
-        defaults.set(true, forKey: migrationKey)
-    }
-
     /// Migrates any persisted llama.cpp selection to the closest MLX model and
     /// removes the old engine's settings and known downloaded GGUF files.
     /// This also handles stale pre-v2.0 selections that should never be active
@@ -682,15 +633,14 @@ struct BisonNotesAIApp: App {
         }
 
         setupAppShortcuts()
+        SummaryModelMigration.run()
         migrateAIEngineSelection()
         Self.migrateIOSOllamaSelection()
         migrateLegacyLlamaCppToMLX()
         migrateAppleIntelligenceToMLX()
         migrateRemovedProviderSelections()
         migrateWhisperKitToParakeet()
-        migrateRemovedModels()
         MLXSwiftSettingsKeys.normalizeStoredModelId(ramGB: DeviceCapabilities.totalRAMInGB)
-        migrateGoogleAIStudioModels()
         migrateiCloudSensitiveBackupDefault()
         setupDarwinNotificationObserver()
         ActionButtonLaunchManager.startObservingRecordingRequests()
@@ -1654,5 +1604,67 @@ private extension View {
         #else
         self
         #endif
+    }
+}
+
+/// Capture the active model before startup can select a different provider.
+enum SummaryModelMigration {
+    static let noticeKey = "pendingSummaryModelNotice_v3.1"
+    private static let completedKey = "summaryModelsMigrated_v3.1"
+
+    private static let names = [
+        "mistral-large-2512": "Mistral Large (25.12)",
+        "mistral-medium-2508": "Mistral Medium (25.08)",
+        "mistral-small-2603": "Mistral Small 4",
+        "magistral-medium-2509": "Magistral Medium (25.09)",
+        "gemini-3.7-flash": "Gemini 3.7 Flash",
+        "gemini-3-flash-preview": "Gemini 3 Flash Preview",
+        "gemini-3.1-flash-lite-preview": "Gemini 3.1 Flash-Lite Preview",
+        "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+        "gemini-4-hydrogen": "Gemini 4 Hydrogen"
+    ]
+
+    static func run(in defaults: UserDefaults = .standard) {
+        let upgrading = defaults.bool(forKey: "hasCompletedFirstSetup") && !defaults.bool(forKey: completedKey)
+        let active = defaults.string(forKey: "SelectedAIEngine")
+        let google = GoogleAIStudioModels.storageKey
+        let mistral = MistralAIModel.storageKey
+
+        // Older builds could use a provider default without ever writing its ID.
+        if upgrading {
+            if active == AIEngineType.googleAIStudio.rawValue, defaults.string(forKey: google) == nil {
+                defaults.set("gemini-3.7-flash", forKey: google)
+            } else if active == AIEngineType.mistralAI.rawValue, defaults.string(forKey: mistral) == nil {
+                defaults.set("mistral-medium-2508", forKey: mistral)
+            }
+        }
+
+        let oldGoogle = defaults.string(forKey: google)
+        let oldMistral = defaults.string(forKey: mistral)
+        // Preserve the older one-time migration without rewriting later custom selections.
+        if !defaults.bool(forKey: "removedModelsMigrated_v1.8") {
+            let removed = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-pro-preview"]
+            if let oldGoogle, removed.contains(oldGoogle) {
+                defaults.set(GoogleAIStudioModels.defaultID, forKey: google)
+            }
+            defaults.set(true, forKey: "removedModelsMigrated_v1.8")
+        }
+        GoogleAIStudioModels.migrateSavedSelection(in: defaults)
+        MistralAIModel.migrateSavedSelection(in: defaults)
+        defaults.set(true, forKey: completedKey)
+
+        guard upgrading else { return }
+        if active == AIEngineType.googleAIStudio.rawValue, let oldGoogle,
+           let newGoogle = defaults.string(forKey: google), newGoogle != oldGoogle {
+            notify(from: oldGoogle, to: newGoogle, in: defaults)
+        } else if active == AIEngineType.mistralAI.rawValue, let oldMistral,
+                  let newID = defaults.string(forKey: mistral), oldMistral != newID {
+            notify(from: oldMistral, to: MistralAIModel.current(in: defaults).displayName, in: defaults)
+        }
+    }
+
+    private static func notify(from old: String, to new: String, in defaults: UserDefaults) {
+        let message = "BisonNotes switched your summaries from \(names[old] ?? old) to \(names[new] ?? new)."
+        defaults.set(message, forKey: noticeKey)
     }
 }

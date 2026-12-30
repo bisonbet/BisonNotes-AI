@@ -77,6 +77,153 @@ final class SummaryThinkingTests: XCTestCase {
         XCTAssertTrue(options.isEmpty)
     }
 
+    func testGoogleAIStudioModelMigrationPreservesOtherSelections() throws {
+        let suiteName = "GoogleAIStudioModelMigrationTests.\(UUID().uuidString)"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { settings.removePersistentDomain(forName: suiteName) }
+
+        let key = GoogleAIStudioModels.storageKey
+        GoogleAIStudioModels.migrateSavedSelection(in: settings)
+        XCTAssertNil(settings.string(forKey: key))
+        XCTAssertEqual(GoogleAIStudioModels.currentID(in: settings), "gemini-4-hydrogen")
+
+        let selections = [
+            "gemini-3.7-flash": "gemini-4-hydrogen",
+            "gemini-3-flash-preview": "gemini-4-hydrogen",
+            "gemini-3.1-flash-lite-preview": "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen": "gemini-4-hydrogen",
+            "gemini-custom": "gemini-custom"
+        ]
+        for (saved, expected) in selections {
+            settings.set(saved, forKey: key)
+            // A restored legacy value also works before startup migration runs.
+            XCTAssertEqual(GoogleAIStudioModels.currentID(in: settings), expected)
+            GoogleAIStudioModels.migrateSavedSelection(in: settings)
+            GoogleAIStudioModels.migrateSavedSelection(in: settings)
+            XCTAssertEqual(settings.string(forKey: key), expected)
+        }
+        XCTAssertFalse(GoogleAIStudioModels.supportsTemperature("gemini-4-hydrogen"))
+        XCTAssertFalse(GoogleAIStudioModels.supportsTemperature("gemini-3.7-flash"))
+        XCTAssertTrue(GoogleAIStudioModels.supportsTemperature("gemini-3.5-flash-lite"))
+    }
+
+    func testGoogleAIStudioOutputLimitInPlainAndStructuredRequests() async throws {
+        let service = GoogleAIStudioService()
+        for (model, configuredTokens, expectedBudget) in [
+            ("gemini-4-hydrogen", 4_096, 65_536),
+            ("gemini-4-hydrogen", 8_192, 65_536),
+            ("gemini-3.5-flash-lite", 4_096, 8_192),
+            ("gemini-custom", 4_096, 4_096)
+        ] {
+            let configuration = GoogleAIStudioService.Configuration(
+                selectedModel: model,
+                temperature: GoogleAIStudioModels.supportsTemperature(model) ? 0.1 : nil,
+                maxTokens: configuredTokens, enabled: true, apiKey: ""
+            )
+            for structured in [true, false] {
+                let body = try await service.createRequestBody(
+                    prompt: "Synthetic transcript",
+                    configuration: configuration,
+                    useStructuredOutput: structured
+                )
+                let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let generation = try XCTUnwrap(payload["generationConfig"] as? [String: Any])
+                XCTAssertEqual(generation["maxOutputTokens"] as? Int, expectedBudget, model)
+                let expectedType = structured ? "application/json" : "text/plain"
+                XCTAssertEqual(generation["responseMimeType"] as? String, expectedType)
+                XCTAssertEqual(generation["temperature"] as? Double, model == "gemini-4-hydrogen" ? nil : 0.1)
+                XCTAssertEqual(generation["responseSchema"] != nil, structured)
+                XCTAssertNil(generation["thinkingConfig"], "Default thinking remains provider-controlled")
+            }
+        }
+    }
+
+    func testSummaryModelNoticeOnlyForActiveChangesAndOnlyUntilDismissed() throws {
+        for (engine, old, expected) in [
+            (AIEngineType.mistralAI, "Mistral Small 4", "Mistral 5 Flash"),
+            (.googleAIStudio, "Gemini 3.7 Flash", "Gemini 4 Hydrogen"),
+            (.mlxSwift, "", "")
+        ] {
+            let suite = UUID().uuidString
+            let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { settings.removePersistentDomain(forName: suite) }
+            settings.set(true, forKey: "hasCompletedFirstSetup")
+            settings.set(engine.rawValue, forKey: "SelectedAIEngine")
+            settings.set("mistral-small-2603", forKey: MistralAIModel.storageKey)
+            settings.set("gemini-3.7-flash", forKey: GoogleAIStudioModels.storageKey)
+            SummaryModelMigration.run(in: settings)
+            SummaryModelMigration.run(in: settings)
+            let message = settings.string(forKey: SummaryModelMigration.noticeKey)
+            if engine == .mlxSwift {
+                XCTAssertNil(message)
+            } else {
+                XCTAssertTrue(try XCTUnwrap(message).contains(old))
+                XCTAssertTrue(try XCTUnwrap(message).contains(expected))
+            }
+            settings.removeObject(forKey: SummaryModelMigration.noticeKey)
+            SummaryModelMigration.run(in: settings)
+            XCTAssertNil(settings.string(forKey: SummaryModelMigration.noticeKey))
+        }
+    }
+
+    func testSummaryModelNoticeForImplicitDefaultsAndUnchangedSelections() throws {
+        for (engine, saved, completed, expected) in [
+            (AIEngineType.googleAIStudio, nil as String?, true, true),
+            (.mistralAI, nil, true, true),
+            (.mistralAI, nil, false, false),
+            (.mistralAI, "mistral-medium-3-5", true, false),
+            (.googleAIStudio, "gemini-3.5-flash-lite", true, false),
+            (.googleAIStudio, "custom", true, false)
+        ] {
+            let suite = UUID().uuidString
+            let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { settings.removePersistentDomain(forName: suite) }
+            settings.set(completed, forKey: "hasCompletedFirstSetup")
+            settings.set(engine.rawValue, forKey: "SelectedAIEngine")
+            let key = engine == .mistralAI ? MistralAIModel.storageKey : GoogleAIStudioModels.storageKey
+            settings.set(saved, forKey: key)
+            SummaryModelMigration.run(in: settings)
+            XCTAssertEqual(settings.string(forKey: SummaryModelMigration.noticeKey) != nil, expected)
+            if !expected { XCTAssertEqual(settings.string(forKey: key), saved) }
+        }
+    }
+
+    func testMistralModelMigrationAndReasoning() throws {
+        let suite = UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(MistralAIModel.current(in: settings), .mistralLarge4)
+        XCTAssertEqual(MistralAIModel.allCases.map(\.rawValue), [
+            "mistral-large-4-0", "mistral-5-flash", "mistral-medium-3-5"
+        ])
+        for (old, expected) in [
+            "mistral-large-2512": "mistral-large-4-0",
+            "mistral-small-2603": "mistral-5-flash",
+            "mistral-medium-2508": "mistral-medium-3-5",
+            "magistral-medium-2509": "mistral-medium-3-5",
+            "mistral-medium-3-5": "mistral-medium-3-5",
+            "custom": "custom"
+        ] {
+            settings.set(old, forKey: MistralAIModel.storageKey)
+            MistralAIModel.migrateSavedSelection(in: settings)
+            XCTAssertEqual(settings.string(forKey: MistralAIModel.storageKey), expected)
+        }
+        for model in MistralAIModel.allCases {
+            let options = SummaryThinkingModelCatalog.requestOptions(
+                modelName: model.rawValue, engine: .mistralAI, level: .light
+            )
+            XCTAssertEqual(options.reasoningEffort, "low")
+            let standard = SummaryThinkingModelCatalog.requestOptions(
+                modelName: model.rawValue, engine: .mistralAI, level: .none
+            )
+            XCTAssertEqual(standard.reasoningEffort, model == .mistralMedium35 ? nil : "low")
+            XCTAssertTrue(SummaryThinkingModelCatalog.emitsReasoningTokens(
+                modelName: model.rawValue, engine: .mistralAI
+            ))
+        }
+    }
+
     func testMajorProviderFamiliesUseTheirNativeLightControl() {
         defaults.set(SummaryThinkingLevel.light.rawValue, forKey: SummaryThinkingLevel.storageKey)
 
@@ -99,11 +246,12 @@ final class SummaryThinkingTests: XCTestCase {
         )
         XCTAssertTrue(oldMistral.isEmpty)
 
-        let gemini3 = SummaryThinkingModelCatalog.requestOptions(
-            modelName: "gemini-3.7-flash",
+        let hydrogen = SummaryThinkingModelCatalog.requestOptions(
+            modelName: "gemini-4-hydrogen",
             engine: .googleAIStudio
         )
-        XCTAssertEqual(gemini3.thinkingLevel, "low")
+        XCTAssertEqual(hydrogen.thinkingLevel, "low")
+        XCTAssertNil(hydrogen.thinkingBudget)
 
         let geminiFlashLite = SummaryThinkingModelCatalog.requestOptions(
             modelName: "gemini-3.5-flash-lite",
@@ -276,7 +424,7 @@ final class SummaryThinkingTests: XCTestCase {
         let cases: [(String, AIEngineType)] = [
             ("aurora/ornith-1.5-35b-a3b-thinking-gguf", .openAICompatible),
             ("magistral-medium-latest", .mistralAI),
-            ("gemini-3.7-flash", .googleAIStudio),
+            ("gemini-4-hydrogen", .googleAIStudio),
             ("qwen3.5:8b", .localLLM),
             ("qwen3.5-4b", .mlxSwift)
         ]

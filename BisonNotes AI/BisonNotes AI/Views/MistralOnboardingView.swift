@@ -15,7 +15,7 @@ struct MistralOnboardingView: View {
     @Environment(\.openURL) private var openURL
 
     @SecureStorage(KeychainSecretStore.mistralAPIKey) private var mistralAPIKey: String = ""
-    @AppStorage("mistralModel") private var mistralModel: String = MistralAIModel.mistralMedium2508.rawValue
+    @AppStorage(MistralAIModel.storageKey) private var mistralModel: String = MistralAIModel.defaultModel.rawValue
     @AppStorage("mistralBaseURL") private var mistralBaseURL: String = "https://api.mistral.ai/v1"
     @AppStorage("mistralTemperature") private var mistralTemperature: Double = 0.1
     @AppStorage("mistralMaxTokens") private var mistralMaxTokens: Int = 4096
@@ -104,7 +104,7 @@ struct MistralOnboardingView: View {
                         .font(.title2)
                         .fontWeight(.bold)
 
-                    Text("Mistral AI offers a free tier with access to all their models -- no credit card required.")
+                    Text("Mistral AI offers a free tier. Model availability depends on your account.")
                         .font(.body)
                         .foregroundColor(.secondary)
                 }
@@ -448,7 +448,7 @@ struct MistralOnboardingView: View {
                         .font(.headline)
 
                     configRow(label: "AI Engine", value: "Mistral AI")
-                    configRow(label: "Summarization Model", value: MistralAIModel.mistralMedium2508.displayName)
+                    configRow(label: "Summarization Model", value: MistralAIModel.defaultModel.displayName)
                     configRow(label: "Transcription Model", value: "Voxtral Mini")
                     configRow(label: "Speaker Diarization", value: "Enabled")
                     configRow(label: "JSON Response Format", value: "Enabled")
@@ -569,7 +569,7 @@ struct MistralOnboardingView: View {
     private func applyConfiguration() {
         // API key is already saved from the test step
         mistralAPIKey = apiKeyInput
-        mistralModel = MistralAIModel.mistralMedium2508.rawValue
+        mistralModel = MistralAIModel.defaultModel.rawValue
         mistralBaseURL = "https://api.mistral.ai/v1"
         mistralTemperature = 0.1
         mistralMaxTokens = 4096

@@ -21,8 +21,11 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     /// eaten by thinking and the answer comes back truncated mid-JSON.
     static let reasoningTokenHeadroom = 4_096
 
-    /// Ceiling for any budget derived here, including truncation retry growth.
+    /// Default ceiling for completion budgets.
     static let maximumCompletionTokenBudget = 32_768
+
+    /// Standard synchronous Hydrogen requests share this limit between thinking and the answer.
+    static let hydrogenCompletionTokenBudget = 65_536
 
     /// Name markers that identify a reasoning model for budgeting purposes only.
     /// This list is deliberately broader than the transport profiles below: an
@@ -71,6 +74,9 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         baseURL: String? = nil,
         level: SummaryThinkingLevel = .current
     ) -> Int {
+        if engine == .googleAIStudio, modelName == GoogleAIStudioModels.defaultID {
+            return hydrogenCompletionTokenBudget
+        }
         guard configured > 0 else { return configured }
         guard emitsReasoningTokens(modelName: modelName, engine: engine, baseURL: baseURL) else {
             return configured
@@ -173,10 +179,10 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
             return .none
         }
 
-        // Compatible Mistral aliases need explicit low or minimal effort to
+        // Some Mistral models need explicit low or minimal effort to
         // prevent reasoning from consuming the full answer cap.
         if case .mistralReasoningEffort = transport,
-           isCompatibleMistralLowDefault(normalized(modelName)) {
+           usesLowMistralEffortByDefault(normalized(modelName)) {
             return SummaryThinkingRequestOptions(
                 reasoningEffort: "low",
                 enableThinking: nil,
@@ -299,14 +305,12 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         case .openAICompatible:
             return UserDefaults.standard.string(forKey: "openAICompatibleModel") ?? ""
         case .mistralAI:
-            return UserDefaults.standard.string(forKey: "mistralModel")
-                ?? MistralAIModel.mistralMedium2508.rawValue
+            return MistralAIModel.current().rawValue
         case .localLLM:
             return UserDefaults.standard.string(forKey: "ollamaModelName")
                 ?? AppSettingsKeys.Defaults.ollamaModelName
         case .googleAIStudio:
-            return UserDefaults.standard.string(forKey: "googleAIStudioModel")
-                ?? "gemini-3.7-flash"
+            return GoogleAIStudioModels.currentID()
         case .mlxSwift:
             return UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.modelId)
                 ?? MLXSwiftSettingsKeys.defaultModelId
@@ -378,7 +382,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         modelName: String,
         normalizedModel model: String
     ) -> SummaryThinkingProfile {
-        if model.contains("gemini-3") || model.contains("gemini3") {
+        if model == GoogleAIStudioModels.defaultID || model.contains("gemini-3") || model.contains("gemini3") {
             return SummaryThinkingProfile(
                 modelName: modelName,
                 support: .controllable(.geminiThinkingLevel)
@@ -467,7 +471,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     }
 
     private static func isMistralAdjustable(_ model: String) -> Bool {
-        isCompatibleMistralLowDefault(model)
+        usesLowMistralEffortByDefault(model)
             || isInklingMini(model)
             || model.contains("mistral-small-2603")
             || model.contains("mistral-small-latest")
@@ -475,8 +479,12 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
             || model.contains("mistral-medium-latest")
     }
 
-    private static func isCompatibleMistralLowDefault(_ model: String) -> Bool {
-        model.contains("mistral-5-nano")
+    private static func usesLowMistralEffortByDefault(_ model: String) -> Bool {
+        model == "mistral-large-4-0"
+            || model == "mistral-large-4"
+            || model == "mistral-5-flash"
+            || model == "mistral-5-0-flash"
+            || model.contains("mistral-5-nano")
             || model.contains("mistral-5-0-nano")
             || model.contains("nemo-chonk-nano")
             || model.contains("nemochonk-nano")
