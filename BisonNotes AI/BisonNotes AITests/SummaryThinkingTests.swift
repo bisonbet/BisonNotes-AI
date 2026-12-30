@@ -139,6 +139,56 @@ final class SummaryThinkingTests: XCTestCase {
         }
     }
 
+    func testSummaryModelNoticeOnlyForActiveChangesAndOnlyUntilDismissed() throws {
+        for (engine, old, expected) in [
+            (AIEngineType.mistralAI, "Mistral Small 4", "Mistral 5 Flash"),
+            (.googleAIStudio, "Gemini 3.7 Flash", "Gemini 4 Hydrogen"),
+            (.mlxSwift, "", "")
+        ] {
+            let suite = UUID().uuidString
+            let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { settings.removePersistentDomain(forName: suite) }
+            settings.set(true, forKey: "hasCompletedFirstSetup")
+            settings.set(engine.rawValue, forKey: "SelectedAIEngine")
+            settings.set("mistral-small-2603", forKey: MistralAIModel.storageKey)
+            settings.set("gemini-3.7-flash", forKey: GoogleAIStudioModels.storageKey)
+            SummaryModelMigration.run(in: settings)
+            SummaryModelMigration.run(in: settings)
+            let message = settings.string(forKey: SummaryModelMigration.noticeKey)
+            if engine == .mlxSwift {
+                XCTAssertNil(message)
+            } else {
+                XCTAssertTrue(try XCTUnwrap(message).contains(old))
+                XCTAssertTrue(try XCTUnwrap(message).contains(expected))
+            }
+            settings.removeObject(forKey: SummaryModelMigration.noticeKey)
+            SummaryModelMigration.run(in: settings)
+            XCTAssertNil(settings.string(forKey: SummaryModelMigration.noticeKey))
+        }
+    }
+
+    func testSummaryModelNoticeForImplicitDefaultsAndUnchangedSelections() throws {
+        for (engine, saved, completed, expected) in [
+            (AIEngineType.googleAIStudio, nil as String?, true, true),
+            (.mistralAI, nil, true, true),
+            (.mistralAI, nil, false, false),
+            (.mistralAI, "mistral-medium-3-5", true, false),
+            (.googleAIStudio, "gemini-3.5-flash-lite", true, false),
+            (.googleAIStudio, "custom", true, false)
+        ] {
+            let suite = UUID().uuidString
+            let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { settings.removePersistentDomain(forName: suite) }
+            settings.set(completed, forKey: "hasCompletedFirstSetup")
+            settings.set(engine.rawValue, forKey: "SelectedAIEngine")
+            let key = engine == .mistralAI ? MistralAIModel.storageKey : GoogleAIStudioModels.storageKey
+            settings.set(saved, forKey: key)
+            SummaryModelMigration.run(in: settings)
+            XCTAssertEqual(settings.string(forKey: SummaryModelMigration.noticeKey) != nil, expected)
+            if !expected { XCTAssertEqual(settings.string(forKey: key), saved) }
+        }
+    }
+
     func testMistralModelMigrationAndReasoning() throws {
         let suite = UUID().uuidString
         let settings = try XCTUnwrap(UserDefaults(suiteName: suite))

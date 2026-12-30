@@ -181,6 +181,9 @@ struct ContentView: View {
             tabContentView
             #endif
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            SummaryModelNotice()
+        }
         .alert("Enable Location Services", isPresented: $showingLocationPermission) {
             Button("Continue") {
                 recorderVM.locationManager.requestLocationPermission()
@@ -585,4 +588,27 @@ struct PersistenceUnavailableView: View {
         .environmentObject(FileImportManager())
         .environmentObject(TranscriptImportManager())
         .environment(\.managedObjectContext, PersistenceController.preview.container.viewContext)
+}
+
+private struct SummaryModelNotice: View {
+    @AppStorage(SummaryModelMigration.noticeKey) private var message: String?
+
+    var body: some View {
+        if let message {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Summary model updated").font(.headline)
+                    Text(message)
+                    Text("You can choose another model in Setup → AI Settings.")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Dismiss") { self.message = nil }
+            }
+            .padding()
+            .background(.regularMaterial)
+        }
+    }
 }
