@@ -2540,10 +2540,6 @@ class CoreDataManager: ObservableObject {
             storedJob.error = marker
             storedJob.completionTime = storedJob.completionTime ?? Date()
         }
-        AppLog.shared.coreData(
-            "job_quarantined id=\(id.uuidString) outcome=durable",
-            level: .error
-        )
     }
 
     func createProcessingJob(

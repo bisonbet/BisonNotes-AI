@@ -7,10 +7,10 @@ Mistral AI offers a **free Experiment tier** with access to all their models -- 
 | Feature | Details |
 |---------|---------|
 | **Transcription** | Voxtral Mini with speaker diarization ($0.003/min on paid tier, included in free) |
-| **Summarization** | Mistral Medium -- automatic summaries, tasks, and reminders |
+| **Summarization** | Mistral Large 4 -- automatic summaries, tasks, and reminders |
 | **Free Tier Limits** | ~2 requests/second, 500K tokens/min, 1B tokens/month |
 | **Credit Card** | Not required for free tier; required for Build/Scale paid tiers |
-| **Models** | All models included (Large, Medium, Magistral) |
+| **Models** | Large 4, 5 Flash (preview), Medium 3.5 (availability depends on account) |
 | **Paid Tiers** | Build (pay-as-you-go) and Scale available for higher rate limits |
 
 ## In-App Guided Setup (Recommended)
@@ -80,7 +80,7 @@ The wizard automatically configures optimal settings:
 | Setting | Value |
 |---------|-------|
 | AI Engine | Mistral AI (selected as active) |
-| Summarization Model | Mistral Medium (25.08) |
+| Summarization Model | Mistral Large 4 |
 | Transcription Engine | Mistral AI (Voxtral Mini) |
 | Speaker Diarization | Enabled |
 | Temperature | 0.1 (focused/consistent) |
@@ -97,7 +97,7 @@ If you prefer to set things up manually instead of using the wizard:
 3. Navigate to **API Keys** and create a new key
 4. In BisonNotes AI, go to **Setup > AI Settings > Mistral AI > Configure**
 5. Paste your API key
-6. Select your preferred model (Medium recommended)
+6. Select your preferred model (Large 4 recommended)
 7. Test the connection
 8. Save settings
 9. Go to **Transcription Settings** and select **Mistral AI** as your transcription engine
@@ -108,7 +108,7 @@ If you prefer to set things up manually instead of using the wizard:
 
 Just record as normal. When you stop recording:
 1. The audio is sent to Voxtral Mini for transcription
-2. The transcript is then sent to Mistral Medium for summarization
+2. The transcript is then sent to your selected Mistral model for summarization
 3. You get a summary with extracted tasks, reminders, and title suggestions
 
 ### Adjusting Settings Later

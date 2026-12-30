@@ -9,6 +9,122 @@ import XCTest
 @testable import BisonNotes_AI
 
 final class MacRecordingReliabilityTests: XCTestCase {
+    func testDelayedEchoSuppressorCancelsReferenceCopyAndPreservesNearSpeech() {
+        var reference: [Float] = []
+        for index in 0..<4_000 {
+            let phase = Double(index)
+            reference.append(Float(sin(phase * 0.071) * 0.32 + sin(phase * 0.019) * 0.12))
+        }
+        let delay = 137
+        let nearSpeech = (0..<4_000).map { index in
+            index > 1_400 && index < 2_700 ? Float(sin(Double(index) * 0.113) * 0.08) : 0
+        }
+        let microphone = (0..<4_000).map { index -> Float in
+            let echo = index >= delay ? reference[index - delay] * 0.35 : 0
+            return echo + nearSpeech[index]
+        }
+
+        let result = DelayedEchoSuppressor.suppress(
+            microphone: microphone,
+            reference: reference,
+            maximumDelaySamples: 250
+        )
+
+        XCTAssertEqual(result.estimatedDelay, delay)
+        XCTAssertGreaterThan(result.correlation, 0.82)
+        let echoBefore = (0..<1_200).reduce(Float.zero) { $0 + microphone[$1] * microphone[$1] }
+        let echoAfter = (0..<1_200).reduce(Float.zero) { $0 + result.samples[$1] * result.samples[$1] }
+        XCTAssertLessThan(echoAfter, echoBefore * 0.15)
+        let nearBefore = (1_500..<2_600).reduce(Float.zero) { $0 + nearSpeech[$1] * nearSpeech[$1] }
+        let nearAfter = (1_500..<2_600).reduce(Float.zero) {
+            let residual = result.samples[$1] - nearSpeech[$1]
+            return $0 + residual * residual
+        }
+        XCTAssertLessThan(nearAfter, nearBefore * 0.15)
+    }
+
+    func testDelayedEchoSuppressorLeavesUnrelatedAudioUntouched() {
+        let reference = (0..<2_000).map { Float(sin(Double($0) * 0.071)) }
+        let unrelated = (0..<2_000).map { Float(cos(Double($0) * 0.037) * 0.2) }
+
+        let result = DelayedEchoSuppressor.suppress(
+            microphone: unrelated,
+            reference: reference,
+            maximumDelaySamples: 200
+        )
+
+        XCTAssertEqual(result.samples, unrelated)
+        XCTAssertEqual(result.appliedGain, 0)
+    }
+
+    func testDelayedEchoSuppressorFindsSeededBroadbandNonMultipleLag() {
+        var state: UInt64 = 0x4D595DF4D0F33173
+        let reference = (0..<8_192).map { _ -> Float in
+            state = state &* 6_364_136_223_846_793_005 &+ 1
+            return Float(Double((state >> 32) & 0xFFFF) / 32_768.0 - 1.0)
+        }
+        let delay = 137
+        let microphone = (0..<(reference.count + delay)).map { index -> Float in
+            guard index >= delay else { return 0 }
+            return reference[index - delay] * 0.4
+        }
+
+        let result = DelayedEchoSuppressor.suppress(
+            microphone: microphone,
+            reference: reference,
+            maximumDelaySamples: 250
+        )
+
+        XCTAssertEqual(result.estimatedDelay, delay)
+        XCTAssertGreaterThan(result.correlation, 0.99)
+        XCTAssertLessThan(result.appliedGain, 0.41)
+        XCTAssertGreaterThan(result.appliedGain, 0.39)
+    }
+
+    func testDelayedEchoSuppressorReducesEchoDuringComparableBroadbandDoubleTalk() {
+        func noise(count: Int, seed: UInt64) -> [Float] {
+            var state = seed
+            return (0..<count).map { _ in
+                state = state &* 6_364_136_223_846_793_005 &+ 1
+                return Float(Double((state >> 32) & 0xFFFF) / 32_768.0 - 1.0)
+            }
+        }
+
+        let reference = noise(count: 8_192, seed: 0x4D595DF4D0F33173)
+        let nearSpeech = noise(count: 8_192, seed: 0x123456789ABCDEF0).map { $0 * 0.12 }
+        let delay = 137
+        let echoGain: Float = 0.12
+        let microphone = (0..<(reference.count + delay)).map { index -> Float in
+            guard index >= delay else { return 0 }
+            return reference[index - delay] * echoGain + nearSpeech[index - delay]
+        }
+
+        let result = DelayedEchoSuppressor.suppress(
+            microphone: microphone,
+            reference: reference,
+            maximumDelaySamples: 250
+        )
+
+        XCTAssertEqual(result.estimatedDelay, delay)
+        XCTAssertGreaterThan(result.correlation, 0.55)
+        let echoBefore = (0..<reference.count).reduce(Float.zero) { total, index in
+            let echo = reference[index] * echoGain
+            return total + echo * echo
+        }
+        let echoAfter = (0..<reference.count).reduce(Float.zero) { total, index in
+            let residual = result.samples[index + delay] - nearSpeech[index]
+            return total + residual * residual
+        }
+        XCTAssertLessThan(echoAfter, echoBefore * 0.25)
+        let nearBefore = nearSpeech.reduce(Float.zero) { $0 + $1 * $1 }
+        let nearAfter = (0..<nearSpeech.count).reduce(Float.zero) { total, index in
+            let residual = result.samples[index + delay] - reference[index] * (echoGain - result.appliedGain)
+            return total + residual * residual
+        }
+        XCTAssertGreaterThan(nearAfter, nearBefore * 0.75)
+        XCTAssertLessThan(nearAfter, nearBefore * 1.25)
+    }
+
 	func testRecordingInputSelectionPreservesPreferenceThenTriesMeetingBridge() {
 		let candidates = [
 			MacRecordingInputCandidate(deviceID: 7, name: "MacBook Microphone"),

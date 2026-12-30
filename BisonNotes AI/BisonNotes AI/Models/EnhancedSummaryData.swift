@@ -364,8 +364,10 @@ public struct EnhancedSummaryData: Codable, Identifiable, Sendable {
         self.recordingName = recordingName
         self.recordingDate = recordingDate
         self.summary = summary
-        self.tasks = tasks.sorted { $0.priority.sortOrder < $1.priority.sortOrder }
-        self.reminders = reminders.sorted { $0.urgency.sortOrder < $1.urgency.sortOrder }
+        self.tasks = tasks.filter { MLXActionFilter.valid($0.text, engine: aiEngine) }
+            .sorted { $0.priority.sortOrder < $1.priority.sortOrder }
+        self.reminders = reminders.filter { MLXActionFilter.valid($0.text, engine: aiEngine) }
+            .sorted { $0.urgency.sortOrder < $1.urgency.sortOrder }
         self.titles = titles.sorted { $0.confidence > $1.confidence }
         self.attachments = attachments
         self.userNotes = userNotes
@@ -396,8 +398,10 @@ public struct EnhancedSummaryData: Codable, Identifiable, Sendable {
         self.recordingName = recordingName
         self.recordingDate = recordingDate
         self.summary = summary
-        self.tasks = tasks.sorted { $0.priority.sortOrder < $1.priority.sortOrder }
-        self.reminders = reminders.sorted { $0.urgency.sortOrder < $1.urgency.sortOrder }
+        self.tasks = tasks.filter { MLXActionFilter.valid($0.text, engine: aiEngine) }
+            .sorted { $0.priority.sortOrder < $1.priority.sortOrder }
+        self.reminders = reminders.filter { MLXActionFilter.valid($0.text, engine: aiEngine) }
+            .sorted { $0.urgency.sortOrder < $1.urgency.sortOrder }
         self.titles = titles.sorted { $0.confidence > $1.confidence }
         self.attachments = attachments
         self.userNotes = userNotes
@@ -428,8 +432,10 @@ public struct EnhancedSummaryData: Codable, Identifiable, Sendable {
         self.recordingName = recordingName
         self.recordingDate = recordingDate
         self.summary = summary
-        self.tasks = tasks.sorted { $0.priority.sortOrder < $1.priority.sortOrder }
-        self.reminders = reminders.sorted { $0.urgency.sortOrder < $1.urgency.sortOrder }
+        self.tasks = tasks.filter { MLXActionFilter.valid($0.text, engine: aiEngine) }
+            .sorted { $0.priority.sortOrder < $1.priority.sortOrder }
+        self.reminders = reminders.filter { MLXActionFilter.valid($0.text, engine: aiEngine) }
+            .sorted { $0.urgency.sortOrder < $1.urgency.sortOrder }
         self.titles = titles.sorted { $0.confidence > $1.confidence }
         self.attachments = attachments
         self.userNotes = userNotes
@@ -506,14 +512,17 @@ public struct EnhancedSummaryData: Codable, Identifiable, Sendable {
         recordingName = try c.decode(String.self, forKey: .recordingName)
         recordingDate = try c.decode(Date.self, forKey: .recordingDate)
         summary = try c.decode(String.self, forKey: .summary)
+        let engine = try c.decode(String.self, forKey: .aiEngine)
+        aiEngine = engine
         tasks = try c.decode([TaskItem].self, forKey: .tasks)
+            .filter { MLXActionFilter.valid($0.text, engine: engine) }
         reminders = try c.decode([ReminderItem].self, forKey: .reminders)
+            .filter { MLXActionFilter.valid($0.text, engine: engine) }
         titles = try c.decode([TitleItem].self, forKey: .titles)
         // New fields — fall back gracefully so legacy stored summaries still load.
         attachments = try c.decodeIfPresent([SummaryAttachment].self, forKey: .attachments) ?? []
         userNotes = try c.decodeIfPresent(String.self, forKey: .userNotes)
         contentType = try c.decode(ContentType.self, forKey: .contentType)
-        aiEngine = try c.decode(String.self, forKey: .aiEngine)
         aiModel = try c.decode(String.self, forKey: .aiModel)
         promptTemplate = try c.decodeIfPresent(SummaryPromptTemplate.self, forKey: .promptTemplate)?.recordedValue
         generatedAt = try c.decode(Date.self, forKey: .generatedAt)

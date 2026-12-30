@@ -236,6 +236,16 @@ extension AudioRecorderViewModel {
 	@MainActor
 	func attemptResumeAfterUnexpectedStop() async {
 		#if os(iOS)
+		// A queued request can arrive after the user paused. A paused recorder
+		// is not an unexpected stop; resumeRecording() is the only way out of a
+		// pause, as with an interruption that begins while paused.
+		guard !isPaused else {
+			AppLog.shared.audioSession(
+				"Ignoring unexpected-stop recovery for a user-paused recording",
+				level: .debug
+			)
+			return
+		}
 		guard let url = recordingURL else {
 			AppLog.shared.audioSession("Unexpected recorder stop had no current segment", level: .error)
 			return

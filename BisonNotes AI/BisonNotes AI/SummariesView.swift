@@ -188,11 +188,15 @@ struct SummariesView: View {
             .navigationTitle("Summaries")
             .searchable(text: $searchText, prompt: "Search summaries, tasks, reminders...")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .primaryAction) {
                     Button(action: { showDateFilter = true }) {
-                        Image(systemName: isDateFilterActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        Label(
+                            "Filter Summaries",
+                            systemImage: isDateFilterActive
+                                ? "line.3.horizontal.decrease.circle.fill"
+                                : "line.3.horizontal.decrease.circle"
+                        )
                     }
-                    .accessibilityLabel("Filter Summaries")
                 }
             }
             .onAppear {
@@ -297,7 +301,7 @@ struct SummariesView: View {
             } else if filtered.isEmpty {
                 noResultsView
             } else if showingFullSummaryList {
-                // The full-list view carries its own date-filter banner and title.
+                // The list column owns the title and filter action in both modes.
                 summariesFullListView
                     #if !os(macOS)
                     .toolbar {
@@ -722,15 +726,6 @@ struct SummariesView: View {
             .scrollContentBackground(.hidden)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("Summaries")
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button(action: { showDateFilter = true }) {
-                    Image(systemName: isDateFilterActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-                .accessibilityLabel("Filter Summaries")
-            }
-        }
     }
 
     private func moreRowView(remainingCount: Int) -> some View {

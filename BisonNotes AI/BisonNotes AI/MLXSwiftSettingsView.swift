@@ -16,40 +16,36 @@ struct MLXModelOption: Identifiable {
     let downloadSize: String
     let downloadSizeBytes: Int64
     let parameters: String
-    let contextWindow: Int
     /// Minimum device RAM in GB required to run this model
     let requiredRAM: Double
 
-    static let available: [MLXModelOption] = {
+    static let current: [MLXModelOption] = {
         var models = [
             MLXModelOption(
                 id: MLXSwiftSettingsKeys.smallModelId,
-                displayName: "Ternary Bonsai 1.7B",
+                displayName: "Bonsai 2 2B",
                 description: "Compact model for devices with limited memory.",
-                downloadSize: "~470 MB",
-                downloadSizeBytes: 470_000_000,
-                parameters: "1.7B",
-                contextWindow: 16_384,
+                downloadSize: "~1.21 GB",
+                downloadSizeBytes: 1_213_000_000,
+                parameters: "2B",
                 requiredRAM: 4.0
             ),
             MLXModelOption(
                 id: MLXSwiftSettingsKeys.defaultModelId,
-                displayName: "Ternary Bonsai 4B",
+                displayName: "Bonsai 2 4B",
                 description: "Fast, memory-efficient model for on-device summaries.",
-                downloadSize: "~1.1 GB",
-                downloadSizeBytes: 1_100_000_000,
+                downloadSize: "~1.88 GB",
+                downloadSizeBytes: 1_884_000_000,
                 parameters: "4B",
-                contextWindow: 16_384,
                 requiredRAM: 6.0
             ),
             MLXModelOption(
                 id: MLXSwiftSettingsKeys.largeModelId,
-                displayName: "Ternary Bonsai 8B",
+                displayName: "Bonsai 2 9B",
                 description: "Slower but higher quality summaries.",
-                downloadSize: "~2.3 GB",
-                downloadSizeBytes: 2_300_000_000,
-                parameters: "8B",
-                contextWindow: 16_384,
+                downloadSize: "~3.48 GB",
+                downloadSizeBytes: 3_475_000_000,
+                parameters: "9B",
                 requiredRAM: 8.0
             )
         ]
@@ -57,25 +53,67 @@ struct MLXModelOption: Identifiable {
         #if os(macOS)
         models.append(MLXModelOption(
             id: MLXSwiftSettingsKeys.macModelId,
-            displayName: "Ternary Bonsai 27B",
+            displayName: "Bonsai 2.5 27B",
             description: "Laptop-class reasoning for high-memory Apple silicon Macs.",
-            downloadSize: "~8.5 GB",
-            downloadSizeBytes: 8_520_000_000,
+            downloadSize: "~8.62 GB",
+            downloadSizeBytes: 8_615_000_000,
             parameters: "27B",
-            contextWindow: 262_144,
             requiredRAM: 16.0
         ))
         #endif
 
         return models
     }()
+
+    static var available: [MLXModelOption] {
+        current + legacy.filter { MLXSwiftSettingsKeys.isInstalledLegacyModel($0.id) }
+    }
+
+    private static let legacy: [MLXModelOption] = [
+        previous(MLXSwiftSettingsKeys.legacySmallModelId, "1.7B", "~470 MB", 470_000_000),
+        previous(MLXSwiftSettingsKeys.legacyDefaultModelId, "4B", "~1.1 GB", 1_100_000_000),
+        previous(MLXSwiftSettingsKeys.legacyLargeModelId, "8B", "~2.3 GB", 2_300_000_000),
+        previous(MLXSwiftSettingsKeys.legacyMacModelId, "27B", "~8.5 GB", 8_520_000_000)
+    ]
+
+    private static func previous(_ id: String, _ size: String, _ label: String, _ bytes: Int64) -> MLXModelOption {
+        MLXModelOption(
+            id: id, displayName: "Bonsai \(size) (Legacy)",
+            description: "Support will end in a future update. Deleted models can’t be downloaded again.",
+            downloadSize: label, downloadSizeBytes: bytes, parameters: size,
+            requiredRAM: MLXSwiftSettingsKeys.minimumRAMGB[id] ?? .infinity
+        )
+    }
 }
 
 // MARK: - MLX Swift Settings View
 
 struct MLXSwiftSettingsView: View {
+    @AppStorage(MLXProcessingMode.key) private var processingMode = MLXProcessingMode.platformDefault
 
-    // MARK: - State
+    @AppStorage(MLXSwiftSettingsKeys.modelId) private var selected = MLXSwiftSettingsKeys.defaultModelId
+    @AppStorage(SummaryThinkingLevel.storageKey) private var thinking = SummaryThinkingLevel.none.rawValue
+    var onConfigurationChanged: (() -> Void)?
+
+    var body: some View {
+        MLXSettingsContent(
+            profile: MLXSampling(
+                modelID: selected,
+                thinking: processingMode == .comprehensive && thinking == SummaryThinkingLevel.light.rawValue,
+                defaults: nil
+            ),
+            onConfigurationChanged: onConfigurationChanged
+        )
+    }
+}
+
+private struct MLXSettingsContent: View {
+    @AppStorage(MLXProcessingMode.key) private var mode = MLXProcessingMode.platformDefault
+    let profile: MLXSampling
+    @State private var showLegacyReminder = false
+    #if os(macOS)
+    @AppStorage(MLXSwiftSettingsKeys.draftEnabled) private var draftEnabled = false
+    #endif
 
     var onConfigurationChanged: (() -> Void)?
 
@@ -83,11 +121,11 @@ struct MLXSwiftSettingsView: View {
 
     @AppStorage(MLXSwiftSettingsKeys.enabled) private var isEnabled = false
     @AppStorage(MLXSwiftSettingsKeys.modelId) private var modelId = MLXSwiftSettingsKeys.defaultModelId
-    @AppStorage(MLXSwiftSettingsKeys.temperature) private var temperature = MLXSwiftSettingsKeys.defaultTemperature
+    @AppStorage private var temperature: Double
     @AppStorage(MLXSwiftSettingsKeys.maxTokens) private var maxTokens = MLXSwiftSettingsKeys.defaultMaxTokens
-    @AppStorage(MLXSwiftSettingsKeys.topK) private var topK = MLXSwiftSettingsKeys.defaultTopK
-    @AppStorage(MLXSwiftSettingsKeys.topP) private var topP = MLXSwiftSettingsKeys.defaultTopP
-    @AppStorage(MLXSwiftSettingsKeys.repetitionPenalty) private var repetitionPenalty = MLXSwiftSettingsKeys.defaultRepetitionPenalty
+    @AppStorage private var topK: Int
+    @AppStorage private var topP: Double
+    @AppStorage private var repetitionPenalty: Double
 
     @StateObject private var downloadManager = MLXSwiftDownloadManager.shared
 
@@ -95,7 +133,14 @@ struct MLXSwiftSettingsView: View {
     @State private var modelToDelete: MLXModelOption?
     @State private var showingAdvancedSettings = false
 
-    init(onConfigurationChanged: (() -> Void)? = nil) {
+    init(profile: MLXSampling, onConfigurationChanged: (() -> Void)?) {
+        self.profile = profile
+        _temperature = AppStorage(wrappedValue: profile.temperature, profile.prefix + MLXSwiftSettingsKeys.temperature)
+        _topK = AppStorage(wrappedValue: profile.topK, profile.prefix + MLXSwiftSettingsKeys.topK)
+        _topP = AppStorage(wrappedValue: profile.topP, profile.prefix + MLXSwiftSettingsKeys.topP)
+        _repetitionPenalty = AppStorage(
+            wrappedValue: profile.repetitionPenalty, profile.prefix + MLXSwiftSettingsKeys.repetitionPenalty
+        )
         self.onConfigurationChanged = onConfigurationChanged
     }
 
@@ -112,11 +157,11 @@ struct MLXSwiftSettingsView: View {
             // Info Section
             Section {
                 if isSupported {
-                    Text("Process transcripts locally using Apple's MLX framework. Models download from Hugging Face on first use. No internet connection required after download.")
+                    Text("Download a model from Hugging Face to summarize transcripts offline.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
-                    Text("MLX Swift requires a device with 4GB+ RAM and Apple Silicon. Your device does not meet this requirement.")
+                    Text("MLX Swift requires Apple silicon and at least 4 GB of memory.")
                         .font(.caption)
                         .foregroundColor(.red)
                 }
@@ -142,6 +187,8 @@ struct MLXSwiftSettingsView: View {
             }
 
             // Generation Settings
+            Section { MLXModePicker(selection: $mode) }
+
             Section("Generation Settings") {
                 temperatureSlider
             }
@@ -170,22 +217,29 @@ struct MLXSwiftSettingsView: View {
         }
         .alert("Delete Model?", isPresented: $showingDeleteConfirmation, presenting: modelToDelete) { model in
             Button("Delete", role: .destructive) {
-                // Temporarily point the download manager at this model to delete it
-                let previousId = modelId
-                modelId = model.id
-                downloadManager.refreshModelStatus()
-                downloadManager.deleteModel()
-                modelId = previousId
-                downloadManager.refreshModelStatus()
+                downloadManager.deleteModel(id: model.id)
             }
             Button("Cancel", role: .cancel) {}
         } message: { model in
-            Text("This will delete \(model.displayName) (\(model.downloadSize)) from your device. You can re-download it later.")
+            if MLXSwiftSettingsKeys.legacyIDs.contains(model.id) {
+                Text("Deleting \(model.displayName) is permanent. You won’t be able to download it again.")
+            } else {
+                Text("Delete \(model.displayName) from this device? You can download it again later.")
+            }
         }
-        .onChange(of: modelId) {
+        .alert("Older Bonsai Models", isPresented: $showLegacyReminder) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Your older models are still installed. Support will end in a future update. "
+                + "If you delete them, you won’t be able to download them again.")
+        }
+        .onChange(of: modelId) { _, newID in
+            showLegacyReminder = MLXSwiftSettingsKeys.canDownload(newID)
+                && MLXSwiftSettingsKeys.hasInstalledLegacyModels
             downloadManager.refreshModelStatus()
             onConfigurationChanged?()
         }
+        .onAppear { downloadManager.refreshModelStatus() }
         .onChange(of: isEnabled) {
             onConfigurationChanged?()
         }
@@ -215,7 +269,7 @@ struct MLXSwiftSettingsView: View {
                 nativeSettingsCard(title: "Overview", systemImage: "cpu", tint: .indigo) {
                     Label {
                         Text(isSupported
-                            ? "Models download from Hugging Face on first use and run locally afterward."
+                            ? "Download a model from Hugging Face to run it locally."
                             : "MLX Swift requires Apple silicon and at least 4 GB of memory.")
                     } icon: {
                         Image(systemName: isSupported ? "lock.shield.fill" : "exclamationmark.triangle.fill")
@@ -244,9 +298,8 @@ struct MLXSwiftSettingsView: View {
                     modelStatusView
                 }
 
-                nativeSettingsCard(title: "Generation", systemImage: "slider.horizontal.3", tint: .purple) {
-                    temperatureSlider
-                }
+                MLXModePicker(selection: $mode)
+                generationCard
 
                 nativeSettingsCard(title: "Advanced", systemImage: "gearshape.2", tint: .secondary) {
                     DisclosureGroup("Advanced Generation Settings", isExpanded: $showingAdvancedSettings) {
@@ -262,6 +315,42 @@ struct MLXSwiftSettingsView: View {
             .padding(28)
         }
         .background(Color(.systemGroupedBackground))
+    }
+
+    private var generationCard: some View {
+        nativeSettingsCard(title: "Generation", systemImage: "slider.horizontal.3", tint: .purple) {
+            if modelId == MLXSwiftSettingsKeys.macModelId {
+                draftSettings
+            }
+            if drafting {
+                Text("Drafting uses temperature 0. Turn it off to adjust sampling.")
+            } else {
+                temperatureSlider
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var draftSettings: some View {
+        if MLXSwiftSettingsKeys.supportsDraft(for: modelId, ramGB: DeviceCapabilities.totalRAMInGB) {
+            Toggle("Use draft head", isOn: $draftEnabled)
+                .disabled(downloadManager.isDownloading || downloadManager.isDownloadQueued)
+                .onChange(of: draftEnabled) { _, enabled in
+                    if enabled && downloadManager.isModelDownloaded && !BonsaiDraft.isInstalled {
+                        downloadManager.startDownload()
+                    }
+                }
+            Text("Adds 266 MB. Drafting uses temperature 0 with thinking off and falls back to standard "
+                + "generation if memory is low. Speed varies by transcript.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if draftEnabled && downloadManager.isModelDownloaded && !BonsaiDraft.isInstalled {
+                Button("Download Draft Head") { downloadManager.startDownload() }
+                    .disabled(downloadManager.isDownloading || downloadManager.isDownloadQueued)
+            }
+        } else {
+            Text("Optional drafting requires at least 24 GB of memory.").font(.caption)
+        }
     }
 
     private var nativeMacHeader: some View {
@@ -297,14 +386,27 @@ struct MLXSwiftSettingsView: View {
     }
     #endif
 
+}
+
+private extension MLXSettingsContent {
     // MARK: - Model Visibility
 
-    /// Models visible for the current device. Every MLX model that fits the
-    /// device is available; the old legacy experimental toggle no longer gates
-    /// MLX model selection.
     private var visibleModels: [MLXModelOption] {
         let deviceRAM = DeviceCapabilities.totalRAMInGB
         return MLXModelOption.available.filter { deviceRAM >= $0.requiredRAM }
+    }
+
+    private var drafting: Bool {
+        #if os(macOS)
+        return modelId == MLXSwiftSettingsKeys.macModelId && BonsaiDraft.requested && BonsaiDraft.isInstalled
+        #else
+        return false
+        #endif
+    }
+
+    private func contextSize(_ id: String) -> Int {
+        let thinking = mode == .comprehensive && SummaryThinkingLevel.current == .light && !(id == modelId && drafting)
+        return MLXSwiftSettingsKeys.contextSize(for: id, thinking: thinking)
     }
 
     // MARK: - Model Row
@@ -315,7 +417,7 @@ struct MLXSwiftSettingsView: View {
         let isDownloaded = isModelDownloaded(model)
 
         Button {
-            if isDownloaded && !isSelected {
+            if !isSelected && isModelDownloaded(model) {
                 modelId = model.id
                 isEnabled = true
                 UserDefaults.standard.set(AIEngineType.mlxSwift.rawValue, forKey: "SelectedAIEngine")
@@ -336,7 +438,8 @@ struct MLXSwiftSettingsView: View {
                             }
                         }
 
-                        Text(model.description)
+                        Text(isDownloaded && !isSelected && MLXSwiftSettingsKeys.canDownload(model.id)
+                            ? "Downloaded. Select to use this model." : model.description)
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .lineLimit(2)
@@ -354,7 +457,7 @@ struct MLXSwiftSettingsView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Label("\(model.contextWindow / 1024)k context", systemImage: "text.alignleft")
+                    Label("\(contextSize(model.id) / 1024)k context", systemImage: "text.alignleft")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -378,13 +481,13 @@ struct MLXSwiftSettingsView: View {
                 } label: {
                     Label("Delete", systemImage: "trash")
                 }
+                .disabled(downloadManager.pendingModelID == model.id)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title2)
                     .foregroundColor(.bisonActionForeground)
             }
-        } else if (downloadManager.isDownloading || downloadManager.isDownloadQueued)
-                    && downloadManager.modelId == model.id {
+        } else if downloadManager.pendingModelID == model.id {
             // A queued download is cancellable too, and showing the arrow for it
             // made the row look untouched while the request sat waiting.
             Button {
@@ -394,11 +497,14 @@ struct MLXSwiftSettingsView: View {
                     .font(.title2)
                     .foregroundColor(.red)
             }
-        } else {
+        } else if MLXSwiftSettingsKeys.canDownload(model.id) {
             Button {
-                modelId = model.id
-                downloadManager.refreshModelStatus()
-                downloadManager.startDownload()
+                // Keep an installed selection working while a replacement downloads.
+                if !downloadManager.isModelDownloaded {
+                    modelId = model.id
+                    downloadManager.refreshModelStatus()
+                }
+                downloadManager.startDownload(for: model.id)
             } label: {
                 Image(systemName: "arrow.down.circle")
                     .font(.title2)
@@ -411,12 +517,7 @@ struct MLXSwiftSettingsView: View {
     /// Check if a specific model is downloaded (independent of the currently selected model).
     private func isModelDownloaded(_ model: MLXModelOption) -> Bool {
         #if canImport(MLXLLM) && canImport(MLXLMCommon)
-        // Use the download manager's check but for a specific model ID
-        if model.id == downloadManager.modelId {
-            return downloadManager.isModelDownloaded
-        }
-        // For non-selected models, check the file system directly
-        return MLXSwiftDownloadManager.shared.checkModelExists(modelId: model.id)
+        return downloadManager.checkModelExists(modelId: model.id)
         #else
         return false
         #endif
@@ -431,8 +532,8 @@ struct MLXSwiftSettingsView: View {
             // started. It has no progress to report, so say what it is waiting on
             // instead of showing a 0% bar that never moves.
             Text(downloadManager.isDownloadQueued
-                 ? "Queued: \(downloadManager.modelDisplayName)"
-                 : "Downloading \(downloadManager.modelDisplayName)")
+                 ? "Queued: \(downloadManager.downloadDisplayName)"
+                 : "Downloading \(downloadManager.downloadDisplayName)")
                 .font(.subheadline)
                 .fontWeight(.medium)
 
@@ -484,6 +585,9 @@ struct MLXSwiftSettingsView: View {
     @ViewBuilder
     private var modelStatusView: some View {
         deferredMaintenanceNoticeView
+        if let error = downloadManager.downloadError, !downloadManager.isDownloading {
+            Text(error).foregroundStyle(.red)
+        }
         if downloadManager.isModelDownloaded {
             HStack {
                 Image(systemName: "checkmark.circle.fill")
@@ -492,7 +596,7 @@ struct MLXSwiftSettingsView: View {
                     Text("Ready")
                         .font(.subheadline)
                         .fontWeight(.medium)
-                    Text("Using \(downloadManager.modelDisplayName)")
+                    Text("Using \(visibleModels.first { $0.id == modelId }?.displayName ?? "On-Device AI")")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -541,10 +645,10 @@ struct MLXSwiftSettingsView: View {
         HStack {
             Text("Context Size")
             Spacer()
-            Text("\(DeviceCapabilities.onDeviceAIContextSize) tokens")
+            Text("\(contextSize(modelId)) tokens")
                 .foregroundColor(.secondary)
         }
-        Text("Automatically set based on device RAM: \(DeviceCapabilities.onDeviceAIContextSize == 8192 ? "8k" : "16k") for devices with \(DeviceCapabilities.onDeviceAIContextSize == 8192 ? "<8GB" : "\u{2265}8GB") RAM")
+        Text("The context window depends on device memory and the thinking setting.")
             .font(.caption2)
             .foregroundColor(.secondary)
 
@@ -558,51 +662,46 @@ struct MLXSwiftSettingsView: View {
             }
         }
 
-        // Top-K
-        Stepper(value: $topK, in: 1...100, step: 5) {
-            HStack {
-                Text("Top-K")
-                Spacer()
-                Text("\(topK)")
-                    .foregroundColor(.secondary)
+        if !drafting {
+            // Top-K
+            Stepper(value: $topK, in: 1...100, step: 5) {
+                HStack {
+                    Text("Top-K")
+                    Spacer()
+                    Text("\(topK)")
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            // Top-P
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Top-P")
+                    Spacer()
+                    Text(String(format: "%.2f", topP))
+                        .foregroundColor(.secondary)
+                }
+                Slider(value: $topP, in: 0.1...1.0, step: 0.05)
+            }
+
+            // Repeat Penalty
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Repeat Penalty")
+                    Spacer()
+                    Text(String(format: "%.2f", repetitionPenalty))
+                        .foregroundColor(.secondary)
+                }
+                Slider(value: $repetitionPenalty, in: 1.0...2.0, step: 0.05)
             }
         }
-
-        // Top-P
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Top-P")
-                Spacer()
-                Text(String(format: "%.2f", topP))
-                    .foregroundColor(.secondary)
-            }
-            Slider(value: $topP, in: 0.1...1.0, step: 0.05)
-        }
-
-        // Repeat Penalty
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Repeat Penalty")
-                Spacer()
-                Text(String(format: "%.2f", repetitionPenalty))
-                    .foregroundColor(.secondary)
-            }
-            Slider(value: $repetitionPenalty, in: 1.0...2.0, step: 0.05)
-        }
-
-        // Custom model ID
-        TextField("Custom Hugging Face Model ID", text: $modelId)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .font(.callout.monospaced())
 
         Button("Reset to Defaults") {
-            modelId = MLXSwiftSettingsKeys.defaultModelId
-            temperature = MLXSwiftSettingsKeys.defaultTemperature
+            temperature = profile.temperature
             maxTokens = MLXSwiftSettingsKeys.defaultMaxTokens
-            topK = MLXSwiftSettingsKeys.defaultTopK
-            topP = MLXSwiftSettingsKeys.defaultTopP
-            repetitionPenalty = MLXSwiftSettingsKeys.defaultRepetitionPenalty
+            topK = profile.topK
+            topP = profile.topP
+            repetitionPenalty = profile.repetitionPenalty
         }
         .foregroundColor(.bisonActionForeground)
     }

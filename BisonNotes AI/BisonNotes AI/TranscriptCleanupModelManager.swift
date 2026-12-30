@@ -29,11 +29,7 @@ enum TranscriptCleanupModelState: Equatable {
 enum TranscriptCleanupModelLocator {
     #if !os(watchOS) && canImport(MLXLLM) && canImport(MLXLMCommon)
     static var directory: URL {
-        // Keep inspection aligned with MLXLMCommon.downloadModel's default hub.
-        ModelConfiguration(
-            id: TranscriptCleanupSettings.modelId,
-            revision: TranscriptCleanupSettings.modelRevision
-        ).modelDirectory(hub: defaultHubApi)
+        LocalMLXModels.directory(TranscriptCleanupSettings.modelId)
     }
 
     static var licenseURL: URL {
@@ -282,7 +278,7 @@ final class TranscriptCleanupModelManager: ObservableObject {
         return TranscriptCleanupModelLocator.isComplete ? .ready : .notDownloaded
     }
 
-    /// `defaultHubApi` downloads through a content-addressed blob cache and
+    /// The Hub client downloads through a content-addressed blob cache and
     /// then copies into its `downloadBase`, so the materialized directory is
     /// only half of what the model occupies. `CacheMaintenanceService` also
     /// sweeps these, but a delete the user asked for should free the space now
@@ -337,13 +333,10 @@ final class TranscriptCleanupModelManager: ObservableObject {
         let diskWriteSignpost = DiskWriteSignposts.begin(.modelDownload)
         defer { DiskWriteSignposts.end(diskWriteSignpost) }
         #if !os(watchOS) && canImport(MLXLLM) && canImport(MLXLMCommon)
-        let configuration = ModelConfiguration(
+        try await LocalMLXModels.download(
             id: TranscriptCleanupSettings.modelId,
-            revision: TranscriptCleanupSettings.modelRevision
-        )
-        _ = try await MLXLMCommon.downloadModel(
-            hub: defaultHubApi,
-            configuration: configuration
+            revision: TranscriptCleanupSettings.modelRevision,
+            matching: ["*.safetensors", "*.json", "*.jinja"]
         ) { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self, self.isDownloading else { return }

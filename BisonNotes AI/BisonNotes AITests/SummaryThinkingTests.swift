@@ -117,7 +117,9 @@ final class SummaryThinkingTests: XCTestCase {
             ("gemini-custom", 4_096, 4_096)
         ] {
             let configuration = GoogleAIStudioService.Configuration(
-                selectedModel: model, temperature: nil, maxTokens: configuredTokens, enabled: true, apiKey: ""
+                selectedModel: model,
+                temperature: GoogleAIStudioModels.supportsTemperature(model) ? 0.1 : nil,
+                maxTokens: configuredTokens, enabled: true, apiKey: ""
             )
             for structured in [true, false] {
                 let body = try await service.createRequestBody(
@@ -128,36 +130,48 @@ final class SummaryThinkingTests: XCTestCase {
                 let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
                 let generation = try XCTUnwrap(payload["generationConfig"] as? [String: Any])
                 XCTAssertEqual(generation["maxOutputTokens"] as? Int, expectedBudget, model)
-                XCTAssertEqual(generation["responseMimeType"] as? String, structured ? "application/json" : "text/plain")
+                let expectedType = structured ? "application/json" : "text/plain"
+                XCTAssertEqual(generation["responseMimeType"] as? String, expectedType)
+                XCTAssertEqual(generation["temperature"] as? Double, model == "gemini-4-hydrogen" ? nil : 0.1)
+                XCTAssertEqual(generation["responseSchema"] != nil, structured)
                 XCTAssertNil(generation["thinkingConfig"], "Default thinking remains provider-controlled")
             }
         }
     }
 
-    func testGoogleAIStudioTruncationDoesNotRetryAtHydrogenCeiling() async {
-        let service = GoogleAIStudioService()
-        let truncated = Data(
-            #"{"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"MAX_TOKENS"}]}"#.utf8
-        )
-        let complete = Data(
-            #"{"candidates":[{"content":{"parts":[{"text":"Done"}]},"finishReason":"STOP"}]}"#.utf8
-        )
-        let hydrogenRetry = await service.retryOutputTokenBudget(
-            after: 65_536, response: truncated, modelName: "gemini-4-hydrogen"
-        )
-        let flashLiteRetry = await service.retryOutputTokenBudget(
-            after: 8_192, response: truncated, modelName: "gemini-3.5-flash-lite"
-        )
-        let flashLiteAtCeiling = await service.retryOutputTokenBudget(
-            after: 32_768, response: truncated, modelName: "gemini-3.5-flash-lite"
-        )
-        let flashLiteComplete = await service.retryOutputTokenBudget(
-            after: 8_192, response: complete, modelName: "gemini-3.5-flash-lite"
-        )
-        XCTAssertNil(hydrogenRetry)
-        XCTAssertEqual(flashLiteRetry, 16_384)
-        XCTAssertNil(flashLiteAtCeiling)
-        XCTAssertNil(flashLiteComplete)
+    func testMistralModelMigrationAndReasoning() throws {
+        let suite = UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(MistralAIModel.current(in: settings), .mistralLarge4)
+        XCTAssertEqual(MistralAIModel.allCases.map(\.rawValue), [
+            "mistral-large-4-0", "mistral-5-flash", "mistral-medium-3-5"
+        ])
+        for (old, expected) in [
+            "mistral-large-2512": "mistral-large-4-0",
+            "mistral-small-2603": "mistral-5-flash",
+            "mistral-medium-2508": "mistral-medium-3-5",
+            "magistral-medium-2509": "mistral-medium-3-5",
+            "mistral-medium-3-5": "mistral-medium-3-5",
+            "custom": "custom"
+        ] {
+            settings.set(old, forKey: MistralAIModel.storageKey)
+            MistralAIModel.migrateSavedSelection(in: settings)
+            XCTAssertEqual(settings.string(forKey: MistralAIModel.storageKey), expected)
+        }
+        for model in MistralAIModel.allCases {
+            let options = SummaryThinkingModelCatalog.requestOptions(
+                modelName: model.rawValue, engine: .mistralAI, level: .light
+            )
+            XCTAssertEqual(options.reasoningEffort, "low")
+            let standard = SummaryThinkingModelCatalog.requestOptions(
+                modelName: model.rawValue, engine: .mistralAI, level: .none
+            )
+            XCTAssertEqual(standard.reasoningEffort, model == .mistralMedium35 ? nil : "low")
+            XCTAssertTrue(SummaryThinkingModelCatalog.emitsReasoningTokens(
+                modelName: model.rawValue, engine: .mistralAI
+            ))
+        }
     }
 
     func testMajorProviderFamiliesUseTheirNativeLightControl() {

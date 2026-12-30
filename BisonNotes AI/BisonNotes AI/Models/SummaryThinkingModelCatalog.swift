@@ -21,15 +21,11 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     /// eaten by thinking and the answer comes back truncated mid-JSON.
     static let reasoningTokenHeadroom = 4_096
 
-    /// Default ceiling for completion budgets and truncation retries.
+    /// Default ceiling for completion budgets.
     static let maximumCompletionTokenBudget = 32_768
 
     /// Standard synchronous Hydrogen requests share this limit between thinking and the answer.
     static let hydrogenCompletionTokenBudget = 65_536
-
-    static func googleAIStudioCompletionTokenCeiling(for modelName: String) -> Int {
-        modelName == GoogleAIStudioModels.defaultID ? hydrogenCompletionTokenBudget : maximumCompletionTokenBudget
-    }
 
     /// Name markers that identify a reasoning model for budgeting purposes only.
     /// This list is deliberately broader than the transport profiles below: an
@@ -57,6 +53,11 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         baseURL: String? = nil
     ) -> Bool {
         if profile(modelName: modelName, engine: engine, baseURL: baseURL).support != .unsupported {
+            return true
+        }
+        if engine == .openAICompatible,
+           let override = compatibleEffortOverride(modelName: modelName, baseURL: baseURL),
+           override != "auto", override != "provider-default" {
             return true
         }
 
@@ -161,8 +162,46 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         level: SummaryThinkingLevel = .current
     ) -> SummaryThinkingRequestOptions {
         let profile = profile(modelName: modelName, engine: engine, baseURL: baseURL)
+        if engine == .openAICompatible,
+           let override = compatibleEffortOverride(modelName: modelName, baseURL: baseURL),
+           override != "auto" {
+            let effort: String? = override == "provider-default" ? nil : override
+            return SummaryThinkingRequestOptions(
+                reasoningEffort: effort,
+                enableThinking: nil,
+                thinkingBudget: nil,
+                thinkingLevel: nil,
+                chatTemplateKwargs: nil,
+                ollamaThinkLevel: nil
+            )
+        }
         guard case .controllable(let transport) = profile.support else {
             return .none
+        }
+
+        // Some Mistral models need explicit low or minimal effort to
+        // prevent reasoning from consuming the full answer cap.
+        if case .mistralReasoningEffort = transport,
+           usesLowMistralEffortByDefault(normalized(modelName)) {
+            return SummaryThinkingRequestOptions(
+                reasoningEffort: "low",
+                enableThinking: nil,
+                thinkingBudget: nil,
+                thinkingLevel: nil,
+                chatTemplateKwargs: nil,
+                ollamaThinkLevel: nil
+            )
+        }
+        if case .mistralReasoningEffort = transport,
+           isInklingMini(normalized(modelName)) {
+            return SummaryThinkingRequestOptions(
+                reasoningEffort: "minimal",
+                enableThinking: nil,
+                thinkingBudget: nil,
+                thinkingLevel: nil,
+                chatTemplateKwargs: nil,
+                ollamaThinkLevel: nil
+            )
         }
 
         // llama.cpp and vLLM default Qwen3 hybrids to thinking ON and ignore
@@ -245,6 +284,16 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         }
     }
 
+    static func compatibleEffortOverrideKey(modelName: String, baseURL: String?) -> String {
+        let endpoint = (baseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let model = normalized(modelName)
+        return "openAICompatibleThinkingOverride.\(endpoint)|\(model)"
+    }
+
+    static func compatibleEffortOverride(modelName: String, baseURL: String?) -> String? {
+        UserDefaults.standard.string(forKey: compatibleEffortOverrideKey(modelName: modelName, baseURL: baseURL))
+    }
+
     static func currentEngine() -> AIEngineType {
         let rawValue = UserDefaults.standard.string(forKey: "SelectedAIEngine")
             ?? AIEngineType.mlxSwift.rawValue
@@ -256,8 +305,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         case .openAICompatible:
             return UserDefaults.standard.string(forKey: "openAICompatibleModel") ?? ""
         case .mistralAI:
-            return UserDefaults.standard.string(forKey: "mistralModel")
-                ?? MistralAIModel.mistralMedium2508.rawValue
+            return MistralAIModel.current().rawValue
         case .localLLM:
             return UserDefaults.standard.string(forKey: "ollamaModelName")
                 ?? AppSettingsKeys.Defaults.ollamaModelName
@@ -391,7 +439,8 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
         modelName: String,
         normalizedModel model: String
     ) -> SummaryThinkingProfile {
-        if model.contains("ternary-bonsai-27b") || model.contains("qwen3.5") || model.contains("qwen3-5") {
+        if model.contains("ternary-bonsai-2-") || model.contains("ternary-bonsai-2.5-")
+            || model.contains("ternary-bonsai-27b") || model.contains("qwen3.5") || model.contains("qwen3-5") {
             return SummaryThinkingProfile(modelName: modelName, support: .controllable(.mlx))
         }
         return SummaryThinkingProfile(modelName: modelName, support: .unsupported)
@@ -400,6 +449,7 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     private static func normalized(_ modelName: String) -> String {
         modelName.lowercased()
             .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -421,10 +471,27 @@ enum SummaryThinkingModelCatalog { // swiftlint:disable:this type_body_length
     }
 
     private static func isMistralAdjustable(_ model: String) -> Bool {
-        model.contains("mistral-small-2603")
+        usesLowMistralEffortByDefault(model)
+            || isInklingMini(model)
+            || model.contains("mistral-small-2603")
             || model.contains("mistral-small-latest")
             || model.contains("mistral-medium-3-5")
             || model.contains("mistral-medium-latest")
+    }
+
+    private static func usesLowMistralEffortByDefault(_ model: String) -> Bool {
+        model == "mistral-large-4-0"
+            || model == "mistral-large-4"
+            || model == "mistral-5-flash"
+            || model == "mistral-5-0-flash"
+            || model.contains("mistral-5-nano")
+            || model.contains("mistral-5-0-nano")
+            || model.contains("nemo-chonk-nano")
+            || model.contains("nemochonk-nano")
+    }
+
+    private static func isInklingMini(_ model: String) -> Bool {
+        model.contains("inkling-2-mini") || model.contains("inkling2-mini")
     }
 
     private static func isOpenAIReasoningModel(_ model: String) -> Bool {

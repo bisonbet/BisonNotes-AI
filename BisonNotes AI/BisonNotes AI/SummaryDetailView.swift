@@ -40,6 +40,7 @@ struct SummaryDetailView: View {
     @State private var locationAddress: String?
     @ObservedObject private var processingManager = BackgroundProcessingManager.shared
     @State private var isRegenerating = false
+    @State private var regenerationMode = MLXProcessingMode.current
     /// The prompt Regenerate uses, starting from this summary's own.
     @State private var regenerationPromptID: String
     /// A transcript this short is shown as-is, so no prompt would run and the
@@ -50,6 +51,7 @@ struct SummaryDetailView: View {
     @State private var regeneratingJobId: UUID?
     @State private var showingRegenerationAlert = false
     @State private var regenerationError: String?
+    @State private var sectionedRetryID: UUID?
     @State private var showingDeleteConfirmation = false
     @State private var showingLocationDetail = false
     @State private var showingTitleSelector = false
@@ -335,6 +337,7 @@ struct SummaryDetailView: View {
                                 dismiss()
                             }
                         } else if job.status.isError {
+                            sectionedRetryID = job.offersSectioned ? job.id : nil
                             regenerationError = job.status.errorMessage ?? "Regeneration failed"
                             showingRegenerationAlert = true
                         }
@@ -343,7 +346,11 @@ struct SummaryDetailView: View {
             }
         }
         .alert("Regeneration Error", isPresented: $showingRegenerationAlert) {
-            Button("OK") {
+            if let id = sectionedRetryID {
+                Button("Continue in Sectioned Mode") { retrySectioned(id) }
+            }
+            Button("OK", role: .cancel) {
+                sectionedRetryID = nil
                 regenerationError = nil
             }
         } message: {
@@ -1280,6 +1287,14 @@ struct SummaryDetailView: View {
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
 
+                if !transcriptIsShownAsIs,
+                   (UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? AIEngineType.mlxSwift.rawValue)
+                    == AIEngineType.mlxSwift.rawValue {
+                    MLXModePicker(selection: $regenerationMode)
+                        .padding(.horizontal)
+                        .disabled(isRegenerating)
+                }
+
                 if isSummaryPromptBetaEnabled {
                     if transcriptIsShownAsIs {
                         Text("Transcripts of \(SummaryManager.shownAsIsWordLimit) words or fewer are shown as-is, so there's no Summary Prompt to choose.")
@@ -1566,7 +1581,7 @@ struct SummaryDetailView: View {
                     engine: selectedEngine,
                     modelName: selectedModel,
                     replacingSummaryId: oldSummaryId,
-                    promptTemplate: promptTemplate
+                    promptTemplate: promptTemplate, processingMode: regenerationMode
                 )
                 await MainActor.run {
                     regeneratingJobId = jobId
@@ -1584,6 +1599,24 @@ struct SummaryDetailView: View {
     }
 
     // MARK: - Helper Views
+
+    private func retrySectioned(_ id: UUID) {
+        sectionedRetryID = nil
+        regenerationError = nil
+        regeneratingJobId = id
+        isRegenerating = true
+        Task {
+            do {
+                try await processingManager.retryLocalSummary(id: id, withoutThinking: true, sectioned: true)
+                regenerationMode = .sectioned
+            } catch {
+                isRegenerating = false
+                regeneratingJobId = nil
+                regenerationError = error.localizedDescription
+                showingRegenerationAlert = true
+            }
+        }
+    }
 
     private func emptyStateView(message: String, icon: String) -> some View {
         HStack {

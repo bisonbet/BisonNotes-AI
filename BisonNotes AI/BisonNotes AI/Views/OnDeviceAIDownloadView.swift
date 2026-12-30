@@ -17,11 +17,18 @@ struct OnDeviceAIDownloadView: View {
 
     // Model info
     private let parakeetVersion = FluidAudioModelInfo.selectedModelVersion
-    private let mlxModel: MLXModelOption = MLXModelOption.available.first { $0.id == MLXSwiftSettingsKeys.defaultModelId }
-        ?? MLXModelOption.available[0]
+    private let mlxModel: MLXModelOption = {
+        let stored = UserDefaults.standard.string(forKey: MLXSwiftSettingsKeys.modelId)
+        let recommended = MLXSwiftSettingsKeys.supportedModelId(stored, forRAM: DeviceCapabilities.totalRAMInGB)
+        if let installed = MLXModelOption.available.first(where: { $0.id == recommended }) {
+            return installed
+        }
+        return MLXModelOption.current[0]
+    }()
 
     private var totalDownloadSize: String {
-        let totalBytes = parakeetVersion.downloadSizeBytes + mlxModel.downloadSizeBytes
+        let totalBytes = (fluidAudioManager.isModelReady ? 0 : parakeetVersion.downloadSizeBytes)
+            + (mlxManager.isModelDownloaded ? 0 : mlxModel.downloadSizeBytes)
         let totalGB = Double(totalBytes) / 1_000_000_000.0
         return String(format: "%.2f GB", totalGB)
     }
@@ -44,7 +51,7 @@ struct OnDeviceAIDownloadView: View {
         .presentationSizing(.page)
         #endif
         .onAppear {
-            // Ensure MLX is configured to use the 4B model before checking download state.
+            // Ensure MLX is configured to use the recommended model before checking download state.
             UserDefaults.standard.set(mlxModel.id, forKey: MLXSwiftSettingsKeys.modelId)
             mlxManager.refreshModelStatus()
         }
@@ -63,7 +70,7 @@ struct OnDeviceAIDownloadView: View {
                     .font(.title2)
                     .fontWeight(.bold)
 
-                Text("To use on-device AI, we need to download two models to your device. Keep the app open while they download.")
+                Text("Keep the app open while any missing models download.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -75,7 +82,7 @@ struct OnDeviceAIDownloadView: View {
                 modelInfoCard(
                     name: "Fast Transcription",
                     description: "Parakeet \(parakeetVersion.displayName)",
-                    size: formatSize(parakeetVersion.downloadSizeBytes),
+                    size: fluidAudioManager.isModelReady ? "Installed" : formatSize(parakeetVersion.downloadSizeBytes),
                     icon: "waveform"
                 )
 
@@ -83,7 +90,7 @@ struct OnDeviceAIDownloadView: View {
                 modelInfoCard(
                     name: mlxModel.displayName,
                     description: "On-Device AI Summary Model",
-                    size: formatSize(mlxModel.downloadSizeBytes),
+                    size: mlxManager.isModelDownloaded ? "Installed" : formatSize(mlxModel.downloadSizeBytes),
                     icon: "brain"
                 )
             }
@@ -191,7 +198,7 @@ struct OnDeviceAIDownloadView: View {
     // MARK: - Actions
 
     private func startBackgroundDownloads() {
-        // Ensure MLX is pointed at the 4B model before starting downloads.
+        // Ensure MLX is pointed at the recommended model before starting downloads.
         UserDefaults.standard.set(mlxModel.id, forKey: MLXSwiftSettingsKeys.modelId)
         mlxManager.refreshModelStatus()
 

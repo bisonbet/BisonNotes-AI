@@ -144,6 +144,9 @@ struct ProcessingJob: Identifiable, Codable {
         self.summaryPromptTemplate = summaryPromptTemplate
     }
 
+    /// System diagnostics can print the activity name verbatim.
+    var activityName: String { "AudioProcessing-\(id.uuidString)" }
+
     func withStatus(_ status: JobProcessingStatus) -> ProcessingJob {
         ProcessingJob(
             id: self.id,
@@ -156,7 +159,7 @@ struct ProcessingJob: Identifiable, Codable {
             progress: self.progress,
             startTime: self.startTime,
             processingStartTime: status == .processing ? Date() : nil,
-            completionTime: status == .completed || status.isCancelled || status.isError ? Date() : self.completionTime,
+            completionTime: status.isTerminal ? Date() : nil,
             chunks: self.chunks,
             error: status.errorMessage,
             localSpeakerLabelsConfiguration: self.localSpeakerLabelsConfiguration,
@@ -653,6 +656,11 @@ class BackgroundProcessingManager: ObservableObject {
     @Published var activeJobs: [ProcessingJob] = []
     @Published var processingStatus: JobProcessingStatus = .ready
     @Published var currentJob: ProcessingJob?
+    let mlxProgress = MLXProgressStore()
+    private var continuedSummary: MLXContinuedProcessing?
+    @Published private(set) var coolingJobs = Set<UUID>()
+    private var coolingTask: Task<Void, Never>?
+    private var coolingInterval = MLXCoolingInterval()
     @Published private(set) var jobLoadError: String? = nil
     @Published private(set) var recoveryIssues: [JobRecoveryIssue] = []
 
@@ -672,6 +680,8 @@ class BackgroundProcessingManager: ObservableObject {
     private var externalTaskHandles: [UUID: Task<Void, Never>] = [:]
     /// Reason for the current cancellation — nil means user-initiated cancel
     private var cancellationReason: String?
+    /// Cancellation can arrive while the processing reservation is being saved.
+    private var cancelledPreparationJobIDs: Set<UUID> = []
     /// Maps job ID → old summary ID for regeneration jobs (delete old summary before saving new)
     private var regenerationSummaryIds: [UUID: UUID] = [:]
     private var backgroundTaskID: PlatformBackgroundTask.ID = .invalid
@@ -767,6 +777,7 @@ class BackgroundProcessingManager: ObservableObject {
                 )
             } else {
                 await resumeInterruptedJobs()
+                restoreCoolingJobs()
             }
             if !activeJobs.filter({ $0.status == .queued }).isEmpty {
                 await processNextJob()
@@ -793,6 +804,7 @@ class BackgroundProcessingManager: ObservableObject {
     }
     func resumePersistedJobsForTesting() async {
         await resumeInterruptedJobs(notify: false)
+        restoreCoolingJobs()
         await processNextJob()
     }
     #endif
@@ -909,7 +921,8 @@ class BackgroundProcessingManager: ObservableObject {
         engine: String,
         modelName: String? = nil,
         replacingSummaryId: UUID? = nil,
-        promptTemplate: SummaryPromptTemplate? = nil
+        promptTemplate: SummaryPromptTemplate? = nil,
+        processingMode: MLXProcessingMode? = nil
     ) async throws -> UUID {
         try requireLoadedJobStore()
 
@@ -953,17 +966,144 @@ class BackgroundProcessingManager: ObservableObject {
             return false
         }
         for existingJob in terminalJobs {
-            guard let jobEntry = try coreDataManager.fetchProcessingJob(id: existingJob.id) else {
-                activeJobs.removeAll { $0.id == existingJob.id }
-                continue
-            }
-            try coreDataManager.deleteProcessingJob(jobEntry)
-            activeJobs.removeAll { $0.id == existingJob.id }
+            try removeSupersededJob(id: existingJob.id)
         }
 
+        if engine == AIEngineType.mlxSwift.rawValue {
+            UserDefaults.standard.set(
+                (processingMode ?? MLXProcessingMode.current).rawValue, forKey: MLXProcessingMode.jobKey(job.id)
+            )
+        }
         try await addJob(job)
-        await processNextJob()
+        await processNextJob(userAction: job.id)
         return job.id
+    }
+
+    private func restoreCoolingJobs() {
+        for job in activeJobs where job.isPausedLocalSummary
+            && UserDefaults.standard.bool(forKey: "mlxCooling.\(job.id)") {
+            setCoolingResume(job.id, enabled: true)
+        }
+    }
+
+    func setCoolingResume(_ id: UUID, enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "mlxCooling.\(id)")
+        guard enabled else {
+            coolingJobs.remove(id)
+            return
+        }
+        coolingJobs.insert(id)
+        guard coolingTask == nil else { return }
+        coolingInterval = MLXCoolingInterval()
+        coolingTask = Task { [weak self] in
+            // Invalidate a Fair streak even for a brief thermal change between polls.
+            let transitions = Task { @MainActor [weak self] in
+                let changes = NotificationCenter.default
+                    .notifications(named: ProcessInfo.thermalStateDidChangeNotification)
+                    .map { _ in () }
+                for await _ in changes {
+                    guard !Task.isCancelled else { return }
+                    self?.coolingInterval.thermalChange()
+                }
+            }
+            defer {
+                transitions.cancel()
+                self?.coolingTask = nil
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                coolingJobs = coolingJobs.filter { id in
+                    activeJobs.contains { $0.id == id && $0.isPausedLocalSummary }
+                }
+                if coolingJobs.isEmpty {
+                    clearCoolingNotice()
+                    return
+                }
+                await resumeIfCool()
+            }
+        }
+    }
+
+    private static let coolingNoticeID = "local-summary-ready"
+
+    private func clearCoolingNotice() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.coolingNoticeID])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.coolingNoticeID])
+    }
+
+    private var coolingVisibility: MLXCoolingInterval.Visibility {
+        #if os(iOS)
+        switch UIApplication.shared.applicationState {
+        case .active: return .active
+        case .background: return .background
+        default: return .inactive
+        }
+        #else
+        return NSApplication.shared.isActive ? .active : .background
+        #endif
+    }
+
+    private func resumeIfCool() async {
+        switch coolingInterval.action(visibility: coolingVisibility, state: ProcessInfo.processInfo.thermalState) {
+        case .wait: return
+        case .withdraw:
+            clearCoolingNotice()
+            return
+        case .notify:
+            await sendNotification(
+                title: "Summary ready to resume",
+                body: "Open BisonNotes to continue your paused summary.",
+                identifier: Self.coolingNoticeID
+            )
+            return
+        case .resume: break
+        }
+        guard currentJob == nil, currentTaskHandle == nil,
+              !activeJobs.contains(where: { $0.status == .queued && !isRecoveryJob($0.id) }),
+              let id = activeJobs.first(where: { coolingJobs.contains($0.id) && $0.isPausedLocalSummary })?.id
+        else { return }
+        do {
+            let skip = UserDefaults.standard.bool(forKey: MLXSummaryJob.key(id))
+            try await retryLocalSummary(id: id, withoutThinking: skip, automatic: true)
+            guard currentJob?.id == id, currentJob?.status == .processing else { return }
+            await sendNotification(
+                title: "Summary resumed",
+                body: "BisonNotes is continuing your summary from saved progress."
+            )
+        } catch MLXInterruption.hot {
+            coolingInterval = MLXCoolingInterval()
+        } catch {
+            setCoolingResume(id, enabled: false)
+            await sendNotification(title: "Summary still paused", body: "Open Background Processing to retry.")
+        }
+    }
+
+    func retryLocalSummary(
+        id: UUID, withoutThinking: Bool, automatic: Bool = false, sectioned: Bool = false
+    ) async throws {
+        try requireLoadedJobStore()
+        try MLXInterruption.checkTemperature()
+        guard let job = activeJobs.first(where: { $0.id == id }), job.canRetryLocalSummary,
+              currentJob?.id != id, !isRecoveryJob(id) else { throw BackgroundProcessingError.jobNotFound }
+        guard !activeJobs.contains(where: {
+            $0.id != id && $0.type.isSummarization && $0.recordingPath == job.recordingPath
+                && ($0.status == .queued || $0.status == .processing)
+        }) else {
+            throw BackgroundProcessingError.processingFailed("A summary is already queued for this recording.")
+        }
+        guard activeJobs.filter({ $0.status == .queued }).count < 20 else {
+            throw BackgroundProcessingError.queueFull
+        }
+        guard !sectioned || job.offersSectioned else { throw BackgroundProcessingError.jobNotFound }
+        try await updateJob(job.withStatus(.queued).withProgress(0))
+        if sectioned {
+            UserDefaults.standard.set(MLXProcessingMode.sectioned.rawValue, forKey: MLXProcessingMode.jobKey(id))
+        }
+        setCoolingResume(id, enabled: false)
+        MLXSummaryJob.setSkipThinking(withoutThinking, for: id)
+        await processNextJob(userAction: automatic ? nil : id)
     }
 
     func cancelActiveJob() async {
@@ -971,7 +1111,11 @@ class BackgroundProcessingManager: ObservableObject {
 
         // Cancel the running task — the Task's catch block will handle
         // status update, cleanup, and processing the next queued job
-        currentTaskHandle?.cancel()
+        if let currentTaskHandle {
+            currentTaskHandle.cancel()
+        } else if let currentJob {
+            cancelledPreparationJobIDs.insert(currentJob.id)
+        }
     }
 
     func cancelQueuedJob(id: UUID) async {
@@ -988,6 +1132,15 @@ class BackgroundProcessingManager: ObservableObject {
     }
 
     func cancelJob(id: UUID) async {
+        if let paused = activeJobs.first(where: { $0.id == id && $0.isPausedLocalSummary }) {
+            setCoolingResume(id, enabled: false)
+            do {
+                try await updateJob(paused.withStatus(.cancelled))
+            } catch {
+                jobLoadError = "Could not cancel the paused summary. \(error.localizedDescription)"
+            }
+            return
+        }
         if let job = currentJob, job.id == id {
             await cancelActiveJob()
         } else if let task = externalTaskHandles[id] {
@@ -1039,6 +1192,7 @@ class BackgroundProcessingManager: ObservableObject {
         // Remove from Core Data first. A failed read/save leaves the in-memory
         // list intact and therefore cannot report a successful cleanup.
         let removedJobIDs = Set(try coreDataManager.deleteCompletedProcessingJobIdentities().compactMap { $0 })
+        removedJobIDs.forEach(MLXSummaryJob.clear)
         activeJobs.removeAll { removedJobIDs.contains($0.id) }
         removeRecoveryIssues(for: removedJobIDs)
     }
@@ -1109,6 +1263,19 @@ class BackgroundProcessingManager: ObservableObject {
         activeJobs.append(job)
     }
 
+    /// A failed lookup or deletion must leave the job and its recovery notice intact.
+    func removeSupersededJob(id: UUID) throws {
+        if let entry = try coreDataManager.fetchProcessingJob(id: id) {
+            try coreDataManager.deleteProcessingJob(entry)
+        }
+        MLXSummaryJob.clear(id)
+        activeJobs.removeAll { $0.id == id }
+        if isRecoveryJob(id) {
+            removeRecoveryIssues(for: [id])
+            AppLog.shared.backgroundProcessing("job_recovery_cleared id=\(id.uuidString) reason=replaced")
+        }
+    }
+
     private func addTranscriptionJob(_ job: ProcessingJob) async throws {
         // For transcription jobs, we want to allow reruns by replacing existing completed/failed jobs
         let existingJobs = activeJobs.filter { existingJob in
@@ -1120,12 +1287,7 @@ class BackgroundProcessingManager: ObservableObject {
         for existingJob in existingJobs {
             AppLog.shared.backgroundProcessing("Removing existing transcription job to allow rerun")
 
-            // Delete durably before dropping the in-memory representation.
-            // A failed lookup/save leaves the prior job available for retry.
-            if let jobEntry = try coreDataManager.fetchProcessingJob(id: existingJob.id) {
-                try coreDataManager.deleteProcessingJob(jobEntry)
-            }
-            activeJobs.removeAll { $0.id == existingJob.id }
+            try removeSupersededJob(id: existingJob.id)
         }
 
         // `createProcessingJob` writes the canonical queued state. Keep the
@@ -1154,6 +1316,9 @@ class BackgroundProcessingManager: ObservableObject {
         jobEntry.completionTime = updatedJob.status.isTerminal ? Date() : updatedJob.completionTime
         jobEntry.error = updatedJob.status.errorMessage
         try coreDataManager.updateProcessingJob(jobEntry)
+        if updatedJob.type.isSummarization && (updatedJob.status == .completed || updatedJob.status.isCancelled) {
+            MLXSummaryJob.clear(updatedJob.id)
+        }
 
         // Durable state is the authorization point for the in-memory state.
         if let index = activeJobs.firstIndex(where: { $0.id == updatedJob.id }) {
@@ -1215,7 +1380,7 @@ class BackgroundProcessingManager: ObservableObject {
         }
     }
 
-    func processNextJob() async {
+    func processNextJob(userAction: UUID? = nil) async {
         guard canUseLoadedJobStore else {
             AppLog.shared.backgroundProcessing(
                 "Job execution withheld because processing-job storage is unavailable",
@@ -1258,6 +1423,7 @@ class BackgroundProcessingManager: ObservableObject {
                 level: .error
             )
             jobLoadError = "Processing could not start because the job state could not be saved."
+            cancelledPreparationJobIDs.remove(nextJob.id)
             currentJob = nil
             processingStatus = .ready
             await endBackgroundTask()
@@ -1281,6 +1447,7 @@ class BackgroundProcessingManager: ObservableObject {
         preparationGate = nil
         currentTaskHandle = Task {
             defer { taskGate?.end() }
+            let continued = processingJob.usesLocalGPU ? MLXContinuedProcessing() : nil
             var completionStatePersisted = false
             // Whether the job's output is already durable. Distinct from
             // `completionStatePersisted`, which is whether that success was
@@ -1288,6 +1455,9 @@ class BackgroundProcessingManager: ObservableObject {
             // be reported as a failure.
             var outputCommitted = false
             do {
+                if cancelledPreparationJobIDs.remove(nextJob.id) != nil {
+                    throw CancellationError()
+                }
                 try Task.checkCancellation()
 
                 // Apply battery-aware processing settings
@@ -1302,12 +1472,19 @@ class BackgroundProcessingManager: ObservableObject {
                     // it unwind and release its model before ASR loads.
                     await taskGate?.waitForCleanupToUnwind()
                     try await processTranscriptionJob(processingJob, engine: engine)
+                    outputCommitted = true
                 case .summarization(let engine):
                     AppLog.shared.backgroundProcessing("Processing summarization job with \(engine)")
+                    continuedSummary = continued
+                    defer {
+                        continued?.finish(success: outputCommitted)
+                        continuedSummary = nil
+                    }
+                    try await continued?.start(userInitiated: userAction == nextJob.id)
+                    if continued?.running == true { await endBackgroundTask() }
                     try await processSummarizationJob(processingJob, engine: engine)
+                    outputCommitted = true
                 }
-
-                outputCommitted = true
 
                 // No cancellation check from here on: the transcript or
                 // summary is durable, so a cancel or an interruption that
@@ -1341,6 +1518,42 @@ class BackgroundProcessingManager: ObservableObject {
                 await performCleanupTasks(for: processingJob)
                 await updateFileMetadata(for: processingJob)
 
+            } catch let failure as MLXStageFailure {
+                cancellationReason = nil
+                if let latest = activeJobs.first(where: { $0.id == nextJob.id }), latest.status == .processing {
+                    do {
+                        let message = failure.localizedDescription
+                        try await updateJob(latest.withStatus(.failed(message)))
+                        AppLog.shared.summarization("[MLX] " + message, level: .error)
+                        await sendNotification(title: "Local Summary Stopped", body: message)
+                    } catch {
+                        jobLoadError = "Could not save the stopped summary job. \(error.localizedDescription)"
+                    }
+                }
+            } catch let interruption as MLXInterruption {
+                cancellationReason = nil
+                if let latest = activeJobs.first(where: { $0.id == nextJob.id }), latest.status == .processing {
+                    do {
+                        // Only the thermal watchdog may requeue a paused local summary.
+                        let paused = latest.withStatus(.failed(interruption.rawValue))
+                        try await updateJob(paused)
+                        let away = continued?.enteredBackground == true || coolingVisibility != .active
+                        let resume = paused.isPausedLocalSummary && !Task.isCancelled
+                            && interruption.shouldResumeAutomatically(leftForeground: away)
+                        if resume { setCoolingResume(latest.id, enabled: true) }
+                        if interruption == .hot {
+                            await sendNotification(
+                                title: "Summary paused for cooling",
+                                body: "Open BisonNotes to resume when cool. See Background Processing for details."
+                            )
+                        } else if !resume {
+                            // The watchdog sends a single ready notice for automatic GPU pauses.
+                            await sendNotification(title: "Local Summary Paused", body: interruption.rawValue)
+                        }
+                    } catch {
+                        jobLoadError = "Could not save the paused summary job. \(error.localizedDescription)"
+                    }
+                }
             } catch is CancellationError {
                 // If the job was already moved to a terminal state (e.g., timed out by the
                 // stale job monitor), don't overwrite it — just clear the cancellation reason.
@@ -2021,6 +2234,38 @@ class BackgroundProcessingManager: ObservableObject {
         return transcriptText
     }
 
+    private func generateJobSummary(
+        _ job: ProcessingJob, text transcriptText: String, recordingDate resolvedRecordingDate: Date
+    ) async throws -> EnhancedSummaryData {
+        // Generate summary using SummaryManager (same path as SummariesView)
+        do {
+            let access = continuedSummary?.access ?? MLXGPUAccess()
+            let context = MLXSummaryJob(id: job.id, access: access) { [weak self] progress in
+                guard let self, self.currentJob?.id == job.id else { return }
+                self.continuedSummary?.report(progress)
+                self.mlxProgress.value = progress
+            }
+            defer { mlxProgress.value = nil }
+            return try await MLXSummaryJob.$current.withValue(context) {
+                try await SummaryManager.shared.generateEnhancedSummary(
+                    from: transcriptText,
+                    for: job.recordingURL,
+                    recordingName: job.recordingName,
+                    recordingDate: resolvedRecordingDate,
+                    engineName: job.type.engineName,
+                    promptTemplate: job.summaryPromptTemplate,
+                    queueOwnsBackgroundTask: backgroundTaskID != .invalid || continuedSummary?.running == true
+                )
+            }
+        } catch {
+            // If the task was cancelled but the error got wrapped, re-throw as CancellationError
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
+    }
+
     private func processSummarizationJob(_ job: ProcessingJob, engine: String) async throws {
         let diskWriteSignpost = DiskWriteSignposts.begin(.summarization)
         defer { DiskWriteSignposts.end(diskWriteSignpost) }
@@ -2082,31 +2327,16 @@ class BackgroundProcessingManager: ObservableObject {
             }
         }
 
-        // Generate summary using SummaryManager (same path as SummariesView)
-        let enhancedSummary: EnhancedSummaryData
-        do {
-            enhancedSummary = try await SummaryManager.shared.generateEnhancedSummary(
-                from: transcriptText,
-                for: job.recordingURL,
-                recordingName: job.recordingName,
-                recordingDate: resolvedRecordingDate,
-                engineName: engine,
-                promptTemplate: job.summaryPromptTemplate
-            )
-        } catch {
-            // If the task was cancelled but the error got wrapped, re-throw as CancellationError
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            throw error
-        }
-
+        let enhancedSummary = try await generateJobSummary(
+            job, text: transcriptText, recordingDate: resolvedRecordingDate
+        )
         try Task.checkCancellation()
 
         // Update progress after summarization
-        let summaryProgressJob = job.withProgress(0.8)
-        try await updateJob(summaryProgressJob)
+        try await updateJob(job.withProgress(0.8))
+        try Task.checkCancellation()
 
+        try continuedSummary?.access.check()
         // Save summary to Core Data using RecordingWorkflowManager
         let workflowManager = enhancedFileManager.getCoordinator()?.workflowManager
             ?? RecordingWorkflowManager(coreDataManager: coreDataManager)
@@ -2341,6 +2571,8 @@ class BackgroundProcessingManager: ObservableObject {
     }
 
     @objc private func appDidEnterBackground() {
+        // Capture the current attempt before asynchronous cleanup or a quick return.
+        continuedSummary?.enteredBackground = true
         AppLog.shared.backgroundProcessing("App entered background")
         Task { @MainActor in
             await handleAppBackgrounding()
@@ -2364,6 +2596,13 @@ class BackgroundProcessingManager: ObservableObject {
     private func handleAppBackgrounding() async {
         AppLog.shared.backgroundProcessing("Handling app backgrounding")
 
+        #if os(iOS)
+        if currentJob?.usesLocalGPU == true {
+            let granted = continuedSummary?.running == true
+            AppLog.shared.backgroundProcessing("[MLX] Background transition. GPU grant: \(granted)")
+            return
+        }
+        #endif
         // If there's an active job, ensure background task is running
         if currentJob != nil {
             if backgroundTaskID == .invalid {
@@ -2486,6 +2725,7 @@ class BackgroundProcessingManager: ObservableObject {
                 if let jobEntry = try coreDataManager.fetchProcessingJob(id: job.id) {
                     try coreDataManager.deleteProcessingJob(jobEntry)
                 }
+                MLXSummaryJob.clear(job.id)
                 activeJobs.removeAll { $0.id == job.id }
             } catch {
                 jobLoadError = "Duplicate processing jobs could not be reconciled: \(error.localizedDescription)"
@@ -2718,8 +2958,10 @@ class BackgroundProcessingManager: ObservableObject {
                 let reason = "The previous processing attempt ended without a verified completion. "
                     + "Review retained output before starting a new attempt."
                 appendRecovery(
-                    for: jobEntry, rawStatus: jobEntry.status, reason: reason,
-                    restoredStatus: .failed(reason), restoredJobs: &restoredJobs,
+                    for: jobEntry,
+                    cause: jobEntry.status == "Processing" ? .processing : .interrupted,
+                    reason: reason,
+                    restoredJobs: &restoredJobs,
                     restoredIssues: &restoredIssues, quarantineFailures: &quarantineFailures
                 )
                 continue
@@ -2727,9 +2969,8 @@ class BackgroundProcessingManager: ObservableObject {
             if let requiredFieldFailure = requiredJobFieldFailure(for: jobEntry) {
                 appendRecovery(
                     for: jobEntry,
-                    rawStatus: jobEntry.status,
+                    cause: .invalidFields,
                     reason: JobRecoveryIssueMessage.invalidJob(requiredFieldFailure),
-                    restoredStatus: .failed(JobRecoveryIssueMessage.invalidJob(requiredFieldFailure)),
                     restoredJobs: &restoredJobs,
                     restoredIssues: &restoredIssues,
                     quarantineFailures: &quarantineFailures
@@ -2744,9 +2985,8 @@ class BackgroundProcessingManager: ObservableObject {
                     let reason = JobRecoveryIssueMessage.invalidJob("the persisted recovery marker is corrupt")
                     appendRecovery(
                         for: jobEntry,
-                        rawStatus: jobEntry.status,
+                        cause: .corruptMarker,
                         reason: reason,
-                        restoredStatus: .failed(reason),
                         restoredJobs: &restoredJobs,
                         restoredIssues: &restoredIssues,
                         quarantineFailures: &quarantineFailures
@@ -2759,9 +2999,8 @@ class BackgroundProcessingManager: ObservableObject {
                 } else {
                     appendRecovery(
                         for: jobEntry,
-                        rawStatus: jobEntry.status,
+                        cause: .restorationFailed,
                         reason: JobRecoveryIssueMessage.invalidJob("one or more required fields could not be restored"),
-                        restoredStatus: .failed("Recovery required"),
                         restoredJobs: &restoredJobs,
                         restoredIssues: &restoredIssues,
                         quarantineFailures: &quarantineFailures
@@ -2771,9 +3010,8 @@ class BackgroundProcessingManager: ObservableObject {
                 let reason = JobRecoveryIssueMessage.unsupportedStatus(rawStatus)
                 appendRecovery(
                     for: jobEntry,
-                    rawStatus: rawStatus,
+                    cause: .unsupportedStatus,
                     reason: reason,
-                    restoredStatus: .failed(reason),
                     restoredJobs: &restoredJobs,
                     restoredIssues: &restoredIssues,
                     quarantineFailures: &quarantineFailures
@@ -2790,21 +3028,31 @@ class BackgroundProcessingManager: ObservableObject {
         }
     }
 
+    // Only log known categories. Persisted statuses can contain arbitrary text.
+    private enum RecoveryCause: String {
+        case processing, interrupted, invalidFields, corruptMarker, restorationFailed, unsupportedStatus
+    }
+
     private func appendRecovery(
         for jobEntry: ProcessingJobEntry,
-        rawStatus: String?,
+        cause: RecoveryCause,
         reason: String,
-        restoredStatus: JobProcessingStatus,
         restoredJobs: inout [ProcessingJob],
         restoredIssues: inout [JobRecoveryIssue],
         quarantineFailures: inout [String]
     ) {
         let issueID = jobEntry.id
+        let rawStatus = jobEntry.status
+        let event = "job_quarantined id=\(issueID?.uuidString ?? "without identity")"
         do {
             try coreDataManager.quarantineProcessingJob(
                 jobEntry,
                 rawStatus: rawStatus,
                 reason: reason
+            )
+            AppLog.shared.backgroundProcessing(
+                "\(event) outcome=durable reason=\(cause.rawValue)",
+                level: .error
             )
             restoredIssues.append(JobRecoveryIssue(
                 jobID: issueID,
@@ -2813,7 +3061,7 @@ class BackgroundProcessingManager: ObservableObject {
                 message: reason,
                 isDurablyQuarantined: true
             ))
-            if let job = convertToProcessingJob(from: jobEntry, status: restoredStatus) {
+            if let job = convertToProcessingJob(from: jobEntry, status: .failed(reason)) {
                 restoredJobs.append(job)
             }
         } catch {
@@ -2828,8 +3076,8 @@ class BackgroundProcessingManager: ObservableObject {
                 "job \(issueID?.uuidString ?? "without identity"): \(error.localizedDescription)"
             )
             AppLog.shared.backgroundProcessing(
-                "job_quarantined id=\(issueID?.uuidString ?? "without identity") outcome=failed "
-                    + "cause=\(error.localizedDescription)",
+                "\(event) outcome=failed reason=\(cause.rawValue) "
+                    + "errorDomain=\((error as NSError).domain) errorCode=\((error as NSError).code)",
                 level: .error
             )
         }
@@ -3003,6 +3251,7 @@ class BackgroundProcessingManager: ObservableObject {
         #if os(macOS)
         return
         #else
+        guard currentJob?.usesLocalGPU != true else { return }
         guard !PlatformApp.isActive else {
             AppLog.shared.backgroundProcessing("Skipping keep-alive audio while app is active", level: .debug)
             return
@@ -3093,6 +3342,8 @@ class BackgroundProcessingManager: ObservableObject {
 
     // MARK: - Background Task Management
 
+    private var processingActivityName: String { currentJob?.activityName ?? "AudioProcessing-JobQueue" }
+
     private func beginBackgroundTask() async {
         #if os(macOS)
         beginMacProcessingActivity()
@@ -3103,15 +3354,7 @@ class BackgroundProcessingManager: ObservableObject {
             return
         }
 
-        // Create descriptive task name based on current job
-        let taskName = if let currentJob = currentJob {
-            "AudioProcessing-\(currentJob.type.displayName.replacingOccurrences(of: " ", with: ""))-" +
-            "\(currentJob.recordingName.prefix(20))"
-        } else {
-            "AudioProcessing-JobQueue"
-        }
-
-        backgroundTaskID = PlatformBackgroundTask.begin(name: taskName) { [weak self] in
+        backgroundTaskID = PlatformBackgroundTask.begin(name: processingActivityName) { [weak self] in
             AppLog.shared.backgroundProcessing("Background task is about to expire", level: .error)
             Task { @MainActor in
                 await self?.handleBackgroundTaskExpiration()
@@ -3161,13 +3404,7 @@ class BackgroundProcessingManager: ObservableObject {
             return
         }
 
-        let activityName = if let currentJob {
-            "AudioProcessing-\(currentJob.type.displayName.replacingOccurrences(of: " ", with: ""))-" +
-            "\(currentJob.recordingName.prefix(20))"
-        } else {
-            "AudioProcessing-JobQueue"
-        }
-        backgroundTaskID = PlatformBackgroundTask.begin(name: activityName)
+        backgroundTaskID = PlatformBackgroundTask.begin(name: processingActivityName)
         backgroundTaskStartTime = Date()
         AppLog.shared.backgroundProcessing(
             "Started macOS processing activity: \(backgroundTaskID.rawValue)",
@@ -3207,6 +3444,13 @@ class BackgroundProcessingManager: ObservableObject {
     private func handleBackgroundTaskExpiration() async {
         AppLog.shared.backgroundProcessing("Background task is expiring, attempting graceful shutdown", level: .error)
 
+        if currentJob?.usesLocalGPU == true {
+            if let continuedSummary, !continuedSummary.running {
+                continuedSummary.access.stop(.foregroundRequired)
+            }
+            await endBackgroundTask()
+            return
+        }
         // Set reason so the Task's CancellationError catch uses .interrupted instead of .cancelled
         cancellationReason = "App went to background"
         currentTaskHandle?.cancel()
@@ -3295,6 +3539,10 @@ class BackgroundProcessingManager: ObservableObject {
         // Check if we have notification permission first
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
+        if identifier == Self.coolingNoticeID {
+            guard coolingVisibility == .background, !coolingJobs.isEmpty,
+                  settings.authorizationStatus == .authorized else { return }
+        }
 
         // Request permission if not yet determined
         if settings.authorizationStatus == .notDetermined {
@@ -3465,6 +3713,7 @@ class BackgroundProcessingManager: ObservableObject {
 
             // Re-queue interrupted jobs after reconciliation (suppress notifications from periodic monitor).
             await resumeInterruptedJobs(notify: false)
+        restoreCoolingJobs()
             if currentJob == nil && activeJobs.contains(where: { $0.status == .queued }) {
                 await processNextJob()
             }
@@ -3492,6 +3741,7 @@ class BackgroundProcessingManager: ObservableObject {
 
         // Include malformed rows which have no activeJobs projection.
         let removedJobIDs = Set(deletedIDs.compactMap { $0 })
+        removedJobIDs.forEach(MLXSummaryJob.clear)
         activeJobs.removeAll { removedJobIDs.contains($0.id) }
         removeRecoveryIssues(for: removedJobIDs)
 
@@ -3505,6 +3755,7 @@ class BackgroundProcessingManager: ObservableObject {
 
     /// Cancel all processing and queued jobs
     func cancelAllJobs() async {
+        for id in coolingJobs { await cancelJob(id: id) }
         // Cancel the running task handle — the Task's catch block will handle
         // status update and cleanup for the active job
         currentTaskHandle?.cancel()
@@ -3567,7 +3818,9 @@ class BackgroundProcessingManager: ObservableObject {
         }
 
         // Clear from memory
+        deletedJobIDs.forEach(MLXSummaryJob.clear)
         activeJobs.removeAll { deletedJobIDs.contains($0.id) }
+        cancelledPreparationJobIDs.subtract(deletedJobIDs)
         recoveryIssues.removeAll()
         currentJob = nil
 

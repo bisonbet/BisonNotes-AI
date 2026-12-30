@@ -25,8 +25,8 @@ struct DeviceCapabilities {
     }
 
     /// MLX-based on-device AI supports devices down to 4GB by way of the small
-    /// 1.7B model. 6GB+ devices get the 4B/8B options; 4-6GB devices are
-    /// limited to the 1.7B model.
+    /// 2B model. 6GB+ devices get the 4B/9B options; 4-6GB devices are
+    /// limited to the 2B model.
     static var supportsMLX: Bool {
         return totalRAMInGB >= 4.0
     }

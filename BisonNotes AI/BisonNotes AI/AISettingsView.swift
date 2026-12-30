@@ -255,8 +255,7 @@ struct AISettingsView: View {
         case .openAICompatible:
             return "API Compatible"
         case .mistralAI:
-            let modelName = UserDefaults.standard.string(forKey: "mistralModel") ?? MistralAIModel.mistralMedium2508.rawValue
-            return MistralAIModel(rawValue: modelName)?.displayName ?? "Mistral"
+            return MistralAIModel.current().displayName
         case .localLLM:
             let modelName = UserDefaults.standard.string(forKey: AppSettingsKeys.ollamaModelName) ?? AppSettingsKeys.Defaults.ollamaModelName
             return modelName
@@ -775,7 +774,15 @@ struct AISettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                CustomSummaryPromptNotice()
+                if currentEngineType == .mlxSwift {
+                    Text("On Device AI aims for about 5% of transcript words for Brief, 10% for Balanced, "
+                         + "and 15% or more for Detailed, including custom prompts. Long recordings use topic "
+                         + "headings. Repetitive recordings may need fewer words.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    CustomSummaryPromptNotice()
+                }
             }
         }
     }
@@ -787,6 +794,12 @@ struct AISettingsView: View {
 
         return AISettingsCard(title: "Summary Thinking", systemImage: "brain", tint: .teal) {
             VStack(alignment: .leading, spacing: 12) {
+                if currentEngineType == .mlxSwift {
+                    Text("On Device AI uses Light thinking only for Comprehensive review while cool, "
+                         + "when the selected model and context allow it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text("Use a short reasoning pass for models that expose a safe thinking control.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
@@ -834,6 +847,27 @@ struct AISettingsView: View {
         for support: SummaryThinkingSupport,
         modelName: String
     ) -> some View {
+        let engine = UserDefaults.standard.string(forKey: "SelectedAIEngine") ?? ""
+        if engine == "OpenAI API Compatible" {
+            let model = UserDefaults.standard.string(forKey: "openAICompatibleModel") ?? ""
+            let baseURL = UserDefaults.standard.string(forKey: "openAICompatibleBaseURL") ?? ""
+            let capabilities = CompatibleCapabilities.resolve(model: model, baseURL: baseURL)
+            if capabilities.reasoning {
+                Label(
+                    capabilities.effort.map { "\(modelName) will use \($0) reasoning." }
+                        ?? "Reasoning is supported by the selected compatible model.",
+                    systemImage: "checkmark.circle"
+                )
+            } else {
+                capabilitySupportMessage(support, modelName: modelName)
+            }
+        } else {
+            capabilitySupportMessage(support, modelName: modelName)
+        }
+    }
+
+    @ViewBuilder
+    private func capabilitySupportMessage(_ support: SummaryThinkingSupport, modelName: String) -> some View {
         switch support {
         case .unsupported:
             Label(

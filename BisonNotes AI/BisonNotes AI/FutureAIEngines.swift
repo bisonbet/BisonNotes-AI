@@ -344,6 +344,11 @@ class LocalLLMEngine: SummarizationEngine, ConnectionTestable {
             return result
 
         } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let summarizationError = error as? SummarizationError,
+               case .responseTruncated = summarizationError {
+                throw summarizationError
+            }
             AppLog.shared.networking("LocalLLMEngine: Complete processing failed, falling back to individual calls: \(error)", level: .error)
 
             // Fallback to individual calls if the complete processing fails
@@ -806,6 +811,11 @@ class GoogleAIStudioEngine: SummarizationEngine {
                     try await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
                 }
             } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                if let summarizationError = error as? SummarizationError,
+                   case .responseTruncated = summarizationError {
+                    throw summarizationError
+                }
                 AppLog.shared.networking("GoogleAI: Error processing chunk \(index + 1): \(error)", level: .error)
                 // Continue with other chunks instead of failing completely
             }
@@ -841,6 +851,11 @@ class GoogleAIStudioEngine: SummarizationEngine {
             do {
                 finalSummary = try await service.generateContent(prompt: metaPrompt, useStructuredOutput: false)
             } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                if let summarizationError = error as? SummarizationError,
+                   case .responseTruncated = summarizationError {
+                    throw summarizationError
+                }
                 // Fallback to combined summary if meta-summary fails
                 finalSummary = combinedSummary
             }
@@ -1340,7 +1355,7 @@ enum AIEngineType: String, CaseIterable {
         case .googleAIStudio:
             return ["Google AI Studio API Key", "Internet Connection", "Usage Credits"]
         case .mlxSwift:
-            return ["Apple Silicon / 4GB+ RAM", "First-use Model Download (~470 MB+)", "No Internet Required"]
+            return ["Apple Silicon / 4GB+ RAM", "First-use Model Download (~1.21 GB+)", "No Internet Required"]
         case .appleNative:
             return ["Apple Intelligence-supported device", "iOS/iPadOS/macOS/visionOS 26+", "No Internet Required"]
         }

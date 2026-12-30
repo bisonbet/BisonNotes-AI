@@ -953,6 +953,51 @@ extension Swift6PersistenceIsolationTests {
         XCTAssertEqual(try reopenedManager.fetchProcessingJob(id: jobID)?.status, "Failed")
     }
 
+    func testReplacementClearsOnlySupersededRecoveryAfterSuccessfulDeletion() throws {
+        let manager = CoreDataManager(persistenceController: PersistenceController(inMemory: true))
+        let context = manager.contextForTesting
+        let replaced = UUID()
+        let retained = UUID()
+        let engine = AIEngineType.mlxSwift.rawValue
+        for id in [replaced, retained] {
+            let entry = ProcessingJobEntry(context: context)
+            entry.id = id
+            entry.jobType = JobType.summarization(engine: engine).displayName
+            entry.engine = engine
+            entry.recordingURL = "\(id).m4a"
+            entry.recordingName = "Recovery fixture"
+            entry.status = "Processing"
+            entry.startTime = Date()
+        }
+        try context.save()
+        let queue = BackgroundProcessingManager.makeForTesting(coreDataManager: manager, startBackgroundWork: false)
+        XCTAssertEqual(queue.recoveryIssues.count, 2)
+
+        let previousFailure = CoreDataManager.injectedSaveFailure
+        let previousOperation = CoreDataManager.injectedSaveOperation
+        defer {
+            CoreDataManager.injectedSaveFailure = previousFailure
+            CoreDataManager.injectedSaveOperation = previousOperation
+        }
+        CoreDataManager.injectedSaveFailure = PersistenceStoreFailure(domain: "RecoveryTest", code: 917)
+        CoreDataManager.injectedSaveOperation = "processing job deletion"
+        XCTAssertThrowsError(try queue.removeSupersededJob(id: replaced))
+        XCTAssertEqual(queue.recoveryIssues.count, 2)
+        XCTAssertEqual(queue.activeJobs.count, 2)
+        XCTAssertNotNil(try manager.fetchProcessingJob(id: replaced))
+
+        CoreDataManager.injectedSaveFailure = nil
+        try queue.removeSupersededJob(id: replaced)
+        XCTAssertNil(try manager.fetchProcessingJob(id: replaced))
+        XCTAssertEqual(queue.activeJobs.map(\.id), [retained])
+        XCTAssertEqual(queue.recoveryIssues.compactMap(\.jobID), [retained])
+
+        try manager.deleteProcessingJob(XCTUnwrap(try manager.fetchProcessingJob(id: retained)))
+        try queue.removeSupersededJob(id: retained)
+        XCTAssertTrue(queue.activeJobs.isEmpty)
+        XCTAssertTrue(queue.recoveryIssues.isEmpty)
+    }
+
     func testPersistedProcessingJobRequiresReviewBeforeReplay() async throws {
         let persistence = PersistenceController(inMemory: true)
         let manager = CoreDataManager(persistenceController: persistence)

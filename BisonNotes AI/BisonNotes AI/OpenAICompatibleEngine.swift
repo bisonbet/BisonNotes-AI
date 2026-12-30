@@ -67,9 +67,13 @@ class OpenAICompatibleEngine: SummarizationEngine, ConnectionTestable {
             throw SummarizationError.aiServiceUnavailable(service: name)
         }
 
+        try Task.checkCancellation()
         do {
-            return try await service.generateSummary(from: text, contentType: contentType)
+            let result = try await service.generateSummary(from: text, contentType: contentType)
+            try Task.checkCancellation()
+            return result
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             AppLog.shared.summarization("CompatibleAPIEngine: Failed to generate summary: \(error)", level: .error)
             throw handleAPIError(error)
         }
@@ -86,6 +90,7 @@ class OpenAICompatibleEngine: SummarizationEngine, ConnectionTestable {
             let result = try await service.processComplete(text: text)
             return result.tasks
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             AppLog.shared.summarization("CompatibleAPIEngine: Failed to extract tasks: \(error)", level: .error)
             throw handleAPIError(error)
         }
@@ -102,6 +107,7 @@ class OpenAICompatibleEngine: SummarizationEngine, ConnectionTestable {
             let result = try await service.processComplete(text: text)
             return result.reminders
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             AppLog.shared.summarization("CompatibleAPIEngine: Failed to extract reminders: \(error)", level: .error)
             throw handleAPIError(error)
         }
@@ -118,6 +124,7 @@ class OpenAICompatibleEngine: SummarizationEngine, ConnectionTestable {
             let result = try await service.processComplete(text: text)
             return result.titles
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             AppLog.shared.summarization("CompatibleAPIEngine: Failed to extract titles: \(error)", level: .error)
             throw handleAPIError(error)
         }
@@ -133,6 +140,7 @@ class OpenAICompatibleEngine: SummarizationEngine, ConnectionTestable {
         do {
             return try await service.classifyContent(text)
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             AppLog.shared.summarization("CompatibleAPIEngine: Failed to classify content: \(error)", level: .error)
             return .general
         }
@@ -148,6 +156,7 @@ class OpenAICompatibleEngine: SummarizationEngine, ConnectionTestable {
         do {
             return try await service.processComplete(text: text)
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             AppLog.shared.summarization("CompatibleAPIEngine: Failed to process complete: \(error)", level: .error)
             throw handleAPIError(error)
         }

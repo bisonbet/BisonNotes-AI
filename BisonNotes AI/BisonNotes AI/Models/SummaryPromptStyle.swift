@@ -180,7 +180,7 @@ struct SummaryPrompt: Codable, Identifiable, Equatable, Sendable {
         case .businessMeeting:
             return "Treats the recording as a meeting: decisions, owners, action items, and next steps."
         case .custom:
-            return "Your own instructions. Replaces Summary Detail and Comedy Mode."
+            return "Your own instructions for the summary’s focus, format and tone."
         }
     }
 
@@ -574,14 +574,20 @@ struct SummaryPromptComposer: Sendable {
 
     /// Length and focus guidance for the narrative summary. Built-ins add their
     /// framing ahead of the detail-level text; a custom prompt replaces it.
-    func detailInstructions(forSourceWordCount sourceWordCount: Int? = nil) -> String {
-        let detail = detailLevel.promptInstructions(forSourceWordCount: sourceWordCount)
+    func detailInstructions(
+        forSourceWordCount sourceWordCount: Int? = nil, systemSetsLength: Bool = false
+    ) -> String {
+        // MLX supplies a single, sized target in the system message for every preset.
+        let detail = systemSetsLength
+            ? "Follow the system guidance on narrative depth and keep the summary factual."
+            : detailLevel.promptInstructions(forSourceWordCount: sourceWordCount)
         switch preset {
         case .standard:
             return detail
         case .personalNotes, .businessMeeting:
             return recordingTypeBlock(name: prompt.name, description: prompt.text) + "\n\n" + detail
         case .custom:
+            let customInstructions = customInstructions(systemSetsLength: systemSetsLength)
             guard let typeName = prompt.recordingType == .auto ? nil : prompt.recordingType.displayName else {
                 return customInstructions
             }
@@ -672,13 +678,14 @@ struct SummaryPromptComposer: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    private var customInstructions: String {
+    private func customInstructions(systemSetsLength: Bool) -> String {
+        let guidance = systemSetsLength ? "focus and tone within the system depth and section guidance" :
+            "focus, length, structure, and tone"
         // Keep the user's text from closing the fence early.
         let fencedText = customText.replacingOccurrences(of: ">>>", with: "> > >")
         return """
         **User's Summary Instructions (narrative summary only):**
-        The user wrote the instructions between <<< and >>>. Follow them for the summary's focus, \
-        length, structure, and tone.
+        The user wrote the instructions between <<< and >>>. Follow them for the summary's \(guidance).
         <<<
         \(fencedText)
         >>>

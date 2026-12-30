@@ -57,6 +57,7 @@ struct ContentView: View {
                     .zIndex(1)
             }
         }
+        .modifier(CompatibleSummaryFailureAlert(manager: .shared))
         .preferredColorScheme(AppAppearance.preferredColorScheme(alwaysDark: alwaysDark))
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .onAppear {

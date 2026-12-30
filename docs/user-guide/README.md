@@ -6,6 +6,7 @@ always shows the guide for the version that's currently on the App Store.
 
 | File | Publishes to | App version |
 | --- | --- | --- |
+| [`bisonnotes-ai-v3-1.html`](bisonnotes-ai-v3-1.html) | `/bisonnotes-ai-v3-1/` | 3.1 |
 | [`bisonnotes-ai-v3-0.html`](bisonnotes-ai-v3-0.html) | `/bisonnotes-ai-v3-0/` | 3.0 |
 | [`bisonnotes-ai-v2-5.html`](bisonnotes-ai-v2-5.html) | `/bisonnotes-ai-v2-5/` | 2.5 |
 
@@ -14,7 +15,7 @@ All addresses are under `https://www.bisonnetworking.com`.
 ## How the app links to the guide
 
 `BisonNotesDocumentation.swift` builds the address from the app's
-major and minor version, so 3.0 opens `/bisonnotes-ai-v3-0/`. A help button
+major and minor version, so 3.1 opens `/bisonnotes-ai-v3-1/`. A help button
 that covers one topic adds that topic's anchor, such as `#bn-ai`. If the
 version can't be read, the app opens `/bisonnotes-ai/`.
 
@@ -28,6 +29,7 @@ builds also land on the right section.
 
 | Address | What it should be |
 | --- | --- |
+| `/bisonnotes-ai-v3-1/` | Page with the 3.1 guide |
 | `/bisonnotes-ai-v3-0/` | Page with the 3.0 guide |
 | `/bisonnotes-ai-v2-5/` | Page with the 2.5 guide |
 | `/bisonnotes-ai/` | **302** redirect to the current App Store version's page (`/bisonnotes-ai-v3-0/` since 3.0 shipped) |

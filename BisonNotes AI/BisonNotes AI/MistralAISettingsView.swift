@@ -13,7 +13,7 @@ struct MistralAISettingsView: View {
 
     @SecureStorage(KeychainSecretStore.mistralAPIKey) private var apiKey: String = ""
     @AppStorage("mistralBaseURL") private var baseURL: String = "https://api.mistral.ai/v1"
-    @AppStorage("mistralModel") private var selectedModel: String = MistralAIModel.mistralMedium2508.rawValue
+    @AppStorage(MistralAIModel.storageKey) private var selectedModel: String = MistralAIModel.defaultModel.rawValue
     @AppStorage("mistralTemperature") private var temperature: Double = 0.1
     @AppStorage("mistralMaxTokens") private var maxTokens: Int = 4096
     @AppStorage("enableMistralAI") private var isEnabled: Bool = false
@@ -29,7 +29,7 @@ struct MistralAISettingsView: View {
     let onConfigurationChanged: () -> Void
 
     private var selectedModelEnum: MistralAIModel {
-        return MistralAIModel(rawValue: selectedModel) ?? .mistralMedium2508
+        return MistralAIModel.resolved(selectedModel)
     }
 
     var body: some View {
@@ -46,7 +46,7 @@ struct MistralAISettingsView: View {
                                     .foregroundColor(.orange)
                             }
 
-                            Text("Mistral AI offers a free tier with all models -- no credit card required. Use the guided setup to create an account and get your API key.")
+                            Text("Use the guided setup to create a free Mistral account and get your API key.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
 
@@ -97,19 +97,22 @@ struct MistralAISettingsView: View {
                         Text("Which model should I choose?")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        Text("• Large: Best quality for complex/long recordings")
+                        Text("• Large 4 for detailed summaries (default)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                        Text("• Medium: Balanced quality & cost (recommended)")
+                        Text("• 5 Flash for fast summaries (preview)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                        Text("• Magistral: Budget-friendly for simple tasks")
+                        Text("• Medium 3.5 for existing workflows")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
 
-                    Picker("Model", selection: $selectedModel) {
+                    Picker("Model", selection: Binding(
+                        get: { selectedModelEnum.rawValue },
+                        set: { selectedModel = $0 }
+                    )) {
                         ForEach(MistralAIModel.allCases, id: \.self) { model in
                             HStack {
                                 Text(model.displayName)
@@ -147,7 +150,7 @@ struct MistralAISettingsView: View {
                         .labelsHidden()
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Context window: \(selectedModelEnum.contextWindow/1000)K tokens • \(selectedModelEnum.costTier) pricing")
+                        Text("Transcript chunk limit: \(selectedModelEnum.contextWindow / 1000)K tokens")
                             .font(.caption)
                             .foregroundColor(.secondary)
                         Text("Large transcripts are automatically chunked and combined")

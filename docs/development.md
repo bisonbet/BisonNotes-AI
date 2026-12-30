@@ -8,7 +8,7 @@ reasoning budgets, live in [`CLAUDE.md`](../CLAUDE.md).
 
 | | Version |
 | --- | --- |
-| App version | 3.0 |
+| App version | 3.1 (build 33) |
 | Xcode | 26.6 or later (tested with Xcode 27) |
 | Swift | 6 (Swift 6 language mode on every target) |
 | iOS / iPadOS deployment target | 18.5 |

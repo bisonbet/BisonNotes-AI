@@ -8,19 +8,13 @@ import os.log
 
 /// The one wording every post-commit failure is reported with.
 ///
-/// Pure so a test can pin that the caller's description survives into the log
-/// line without writing to the app's real rolling error log, which the
-/// troubleshooting export ships to the user.
-///
-/// Carries both forms deliberately. `localizedDescription` is what the five
-/// migrated sites logged and is the readable half for `NSError`s out of Core
-/// Data; the raw value is what keeps an enum case and its associated values
-/// legible, where `localizedDescription` degrades to "The operation couldn't be
-/// completed."
+/// Pure so a test can pin that the caller's description and privacy-safe error
+/// details survive into the log line without writing to the app's real rolling
+/// error log, which the troubleshooting export ships to the user.
 enum PostCommitLog {
     static func message(_ description: String, error: Error) -> String {
         "\(description) did not complete after its commit: "
-            + "\(error.localizedDescription) (\(error))"
+            + LogPrivacy.errorDescription(error)
     }
 }
 

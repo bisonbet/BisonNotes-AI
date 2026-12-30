@@ -124,7 +124,6 @@ actor GoogleAIStudioService {
 
     struct GenerationConfig: Codable, Sendable {
         let responseMimeType: String
-        let responseSchema: Schema?
         let temperature: Double?
         let maxOutputTokens: Int?
         let thinkingConfig: ThinkingConfig?
@@ -133,25 +132,6 @@ actor GoogleAIStudioService {
     struct ThinkingConfig: Codable, Sendable {
         let thinkingLevel: String?
         let thinkingBudget: Int?
-    }
-
-    struct Schema: Codable, Sendable {
-        let type: String
-        let properties: [String: SchemaProperty]
-        let required: [String]
-        let propertyOrdering: [String]
-    }
-
-    struct SchemaProperty: Codable, Sendable {
-        let type: String
-        let description: String?
-        let maxItems: Int?
-
-        init(type: String, description: String? = nil, maxItems: Int? = nil) {
-            self.type = type
-            self.description = description
-            self.maxItems = maxItems
-        }
     }
 
     struct GeminiResponse: Codable, Sendable {
@@ -245,33 +225,16 @@ actor GoogleAIStudioService {
         // be held to the same endpoint policy as every other AI service's.
         let session = URLSession(configuration: config, delegate: EndpointRedirectGuard.shared, delegateQueue: nil)
 
-        var attemptedBudget = configuration.outputTokenBudget
+        let attemptedBudget = configuration.outputTokenBudget
         request.httpBody = try createRequestBody(
             prompt: prompt,
             configuration: configuration,
             useStructuredOutput: useStructuredOutput
         )
-        var data = try await performRequest(request, using: session)
-
-        if let grownBudget = retryOutputTokenBudget(
-            after: attemptedBudget,
-            response: data,
-            modelName: configuration.selectedModel
-        ) {
-            logger.error(
-                "Google AI Studio stopped at the \(attemptedBudget)-token output limit; retrying once with \(grownBudget)"
-            )
-            attemptedBudget = grownBudget
-            request.httpBody = try createRequestBody(
-                prompt: prompt,
-                configuration: configuration,
-                useStructuredOutput: useStructuredOutput,
-                maxOutputTokens: attemptedBudget
-            )
-            data = try await performRequest(request, using: session)
-        }
+        let data = try await performRequest(request, using: session)
 
         guard !responseWasTruncated(data) else {
+            logger.error("Google AI Studio stopped at the configured \(attemptedBudget)-token output limit")
             throw SummarizationError.responseTruncated(
                 service: "Google AI Studio (\(configuration.selectedModel))",
                 tokenLimit: attemptedBudget,
@@ -291,10 +254,9 @@ actor GoogleAIStudioService {
     func createRequestBody(
         prompt: String,
         configuration: Configuration,
-        useStructuredOutput: Bool,
-        maxOutputTokens: Int? = nil
+        useStructuredOutput: Bool
     ) throws -> Data {
-        let maxOutputTokens = maxOutputTokens ?? configuration.outputTokenBudget
+        let maxOutputTokens = configuration.outputTokenBudget
         if useStructuredOutput {
             return try createStructuredRequest(
                 prompt: prompt,
@@ -343,12 +305,6 @@ actor GoogleAIStudioService {
         }
 
         return data
-    }
-
-    func retryOutputTokenBudget(after attemptedBudget: Int, response: Data, modelName: String) -> Int? {
-        let ceiling = SummaryThinkingModelCatalog.googleAIStudioCompletionTokenCeiling(for: modelName)
-        guard attemptedBudget < ceiling, responseWasTruncated(response) else { return nil }
-        return min(attemptedBudget * 2, ceiling)
     }
 
     private func responseWasTruncated(_ data: Data) -> Bool {
@@ -450,9 +406,6 @@ actor GoogleAIStudioService {
             contents: [Content(parts: [Part(text: prompt)])],
             generationConfig: GenerationConfig(
                 responseMimeType: "text/plain",
-                responseSchema: configuration.selectedModel == GoogleAIStudioModels.defaultID
-                    ? nil
-                    : Schema(type: "STRING", properties: [:], required: [], propertyOrdering: []),
                 temperature: configuration.temperature,
                 maxOutputTokens: maxOutputTokens,
                 thinkingConfig: geminiThinkingConfig(for: configuration.selectedModel)

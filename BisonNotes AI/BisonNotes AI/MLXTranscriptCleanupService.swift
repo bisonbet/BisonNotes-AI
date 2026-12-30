@@ -10,6 +10,7 @@ import Foundation
 
 #if !os(watchOS) && canImport(MLXLLM) && canImport(MLXLMCommon)
 import MLX
+import Tokenizers
 import MLXLLM
 import MLXLMCommon
 #endif
@@ -69,10 +70,7 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
         try Task.checkCancellation()
 
         // The directory configuration reads local files only.
-        let tokenizer = try await loadTokenizer(
-            configuration: ModelConfiguration(directory: TranscriptCleanupModelLocator.directory),
-            hub: defaultHubApi
-        )
+        let tokenizer = try await AutoTokenizer.from(modelFolder: TranscriptCleanupModelLocator.directory)
         guard tokenizer.hasChatTemplate else {
             throw TranscriptCleanupNormalizerError.templateUnavailable
         }
@@ -92,13 +90,9 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
     }
 
     func normalize(_ rawText: String) async throws -> TranscriptCleanupGeneration {
-        try Task.checkCancellation()
+        try MLXInterruption.checkTemperature()
         let container = try await loadContainer()
-        let tokenizer = await container.tokenizer
-        guard tokenizer.hasChatTemplate else {
-            throw TranscriptCleanupNormalizerError.templateUnavailable
-        }
-
+        try MLXInterruption.checkTemperature()
         let messages = TranscriptCleanupSettings.messages(for: rawText)
         // `prepare` renders the chat template; its token count is the request
         // size, so the template is rendered once here rather than once to
@@ -149,7 +143,7 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
                 output += chunk
             case .info(let info):
                 completionInfo = info
-            case .toolCall:
+            case .toolCall, .rejectedToolCall, .steering, .reasoning:
                 throw TranscriptCleanupNormalizerError.generationFailed
             }
         }
@@ -209,10 +203,8 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
                 + "active=\(beforeLoad.activeMemory / (1024 * 1024))MB, "
                 + "cache=\(beforeLoad.cacheMemory / (1024 * 1024))MB"
         )
-        let container = try await loadModelContainer(
-            hub: defaultHubApi,
-            directory: TranscriptCleanupModelLocator.directory
-        )
+        try MLXGPUAccess.current?.check()
+        let container = try await LocalMLXModels.load(from: TranscriptCleanupModelLocator.directory)
         modelContainer = container
         let afterLoad = Memory.snapshot()
         AppLog.shared.transcription(
@@ -232,6 +224,7 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
         let inputTransfer = TranscriptCleanupInputTransfer(input)
         return try await withThrowingTaskGroup(of: [Generation].self) { group in
             group.addTask { [container, inputTransfer] in
+                try MLXGPUAccess.current?.check()
                 let stream = try await container.generate(
                     input: inputTransfer.consume(),
                     parameters: parameters
@@ -245,6 +238,12 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
                 // report it as cancellation, not as a failed generation.
                 try Task.checkCancellation()
                 return values
+            }
+            group.addTask {
+                while true {
+                    try MLXInterruption.checkTemperature()
+                    try await Task.sleep(for: .seconds(1))
+                }
             }
             group.addTask {
                 // Bounds one model call. A piece that hits it keeps its
@@ -266,7 +265,7 @@ actor MLXTranscriptCleanupService: TranscriptCleanupNormalizing {
         switch reason {
         case .stop: return .stop
         case .length: return .length
-        case .cancelled: return .cancelled
+        case .cancelled, .steered, .interrupted: return .cancelled
         }
     }
 }
