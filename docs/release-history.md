@@ -14,6 +14,10 @@ release's complete user guide is in [user-guide](user-guide/README.md).
 - **Local summary recovery.** Completed passes are saved on the device. When
   background GPU access ends or the device gets too warm, a paused summary can
   resume in the foreground. You can turn this off in Background Processing.
+- **Cloud summaries.** Google AI Studio now defaults to Gemini 4 Hydrogen.
+  Mistral offers Large 4, 5 Flash (preview), and Medium 3.5. The app migrates
+  [older selections](features.md#cloud-summary-model-changes-in-31) automatically
+  and shows a dismissible notice if your active summary model changes.
 - **Compatible API.** Settings show model capabilities and their source. The app
   uses provider limits when available and falls back to its model catalog.
   Empty, repetitive, or truncated responses get specific recovery guidance.

@@ -68,6 +68,7 @@
   <strong>What&rsquo;s new in 3.1</strong>
   <ul>
     <li><strong>Cleaner meeting audio on Mac.</strong> BisonNotes reduces delayed copies of system audio in the microphone track. On iPhone and iPad, interruption recovery respects a manual pause.</li>
+    <li><strong>Cloud summaries.</strong> Google AI Studio now defaults to Gemini 4 Hydrogen. New Mistral setups use Large 4. <a href="#bn-cloud-models">Check which model replaced yours.</a></li>
     <li><strong>Compatible API settings.</strong> Check the selected model&rsquo;s limits and reasoning support before summarizing a long recording.</li>
     <li><strong>New on-device models.</strong> Choose a Bonsai 2 model or try Bonsai 2.5 27B on a supported Mac. Previously downloaded models remain available for now.</li>
     <li><strong>Three summary modes.</strong> Choose Quick, Sectioned, or Comprehensive to control how the app handles long recordings. Sectioned is the default on iPhone and iPad. Comprehensive is the default on Mac.</li>
@@ -100,7 +101,7 @@
     <div class="bn-card bn-card-a">
       <h4>Initial Setup Options</h4>
       <ul>
-        <li><strong>Mistral AI (Free):</strong> Free cloud AI &mdash; no credit card required. A guided wizard walks you through creating a free Mistral account and API key in about 2 minutes. Includes transcription (Voxtral Mini with speaker diarization) and AI summaries (Mistral Medium). Paid tiers available for higher rate limits.</li>
+        <li><strong>Mistral AI:</strong> Set up cloud transcription and summaries with a Mistral API key. Check that your account includes API usage.</li>
         <li><strong>On Device AI:</strong> Private, on-device processing. No data leaves your device. Uses MLX Swift for summaries on 4GB+ devices and Parakeet for transcription. Models download once, then run locally.</li>
         <li><strong>Advanced &amp; Other Options:</strong> Configure providers manually. Includes Google AI Studio, Mistral AI, Compatible API, and Ollama on native macOS. If you already have an AI provider configured, your existing settings are preserved.</li>
       </ul>
@@ -361,6 +362,21 @@
 
 <div class="bn-info"><strong>Overview:</strong> BisonNotes AI supports multiple AI engines for transcription and summarization. Each has different capabilities, requirements, and pricing.</div>
 
+<details id="bn-cloud-models">
+  <summary>What happens to my cloud summary model when I upgrade?</summary>
+  <div class="dd">
+    <p>If your active model changes, <strong>Summary model updated</strong> shows both names. Select <strong>Dismiss</strong> to clear the notice. To change models, open <strong>Setup &rarr; AI Settings</strong> and configure the provider.</p>
+    <ul>
+      <li>Gemini 3.7 Flash and Gemini 3 Flash Preview move to <strong>Gemini 4 Hydrogen</strong>.</li>
+      <li>Gemini 3.1 Flash-Lite Preview moves to <strong>Gemini 3.5 Flash-Lite</strong>.</li>
+      <li>Mistral Large (25.12) moves to <strong>Mistral Large 4</strong>.</li>
+      <li>Mistral Small 4 (26.03) moves to <strong>Mistral 5 Flash</strong> (preview).</li>
+      <li>Mistral Medium (25.08), including the previous default, and Magistral Medium (25.09) move to <strong>Mistral Medium 3.5</strong>.</li>
+    </ul>
+    <p>Inactive providers update silently. Existing Medium 3.5 and Gemini 3.5 Flash-Lite selections stay in place. Your transcription settings stay the same.</p>
+  </div>
+</details>
+
 <!-- On Device AI -->
 <details>
   <summary>1. On Device AI — Free &amp; Private</summary>
@@ -421,8 +437,8 @@
 
     <h4>Available Models</h4>
     <ul>
-      <li><strong>Gemini 4 Hydrogen</strong> (Default) — Uses Google’s sampling defaults.</li>
-      <li><strong>Gemini 3.5 Flash-Lite</strong> — Keeps the temperature control for routine summaries.</li>
+      <li><strong>Gemini 4 Hydrogen</strong> (Default) — Uses Google’s sampling defaults. The 65,536-token output limit includes thinking. Temperature and output limit controls are hidden.</li>
+      <li><strong>Gemini 3.5 Flash-Lite</strong> — Lets you adjust temperature and the output limit.</li>
     </ul>
     <p><strong>Best for:</strong> Balanced performance and cost, with free tier for getting started</p>
   </div>
@@ -468,14 +484,10 @@
 
 <!-- Mistral AI -->
 <details>
-  <summary>4. Mistral AI — Summarization &amp; Transcription <span class="bn-badge bn-b-free">Free Tier</span></summary>
+  <summary>4. Mistral AI — Summarization &amp; Transcription</summary>
   <div class="dd">
     <span class="bn-badge bn-b-cloud">Cloud</span>
-    <span class="bn-badge bn-b-free">Free Tier Available</span>
-    <span class="bn-badge bn-b-paid">Paid Tiers Available</span>
-    <p><strong>Type:</strong> Cloud &bull; <strong>Cost:</strong> Free tier available (no credit card); paid tiers for higher rate limits &bull; <strong>Internet:</strong> Required</p>
-
-    <div class="bn-ok"><strong>Free Tier:</strong> Mistral AI offers a free Experiment plan with access to all models. No credit card required &mdash; just a verified phone number. Includes ~2 requests/second, 500K tokens/min, and 1B tokens/month. More than enough for personal use. You can upgrade to paid Build or Scale tiers anytime at <a href="https://console.mistral.ai" target="_blank" rel="noopener">console.mistral.ai</a> for higher rate limits and production use.</div>
+    <p>Internet access and a Mistral API key are required. Even if the setup screen says “Free,” Mistral’s Free mode excludes API requests. Check <a href="https://docs.mistral.ai/admin/billing-usage/usage-limits" target="_blank" rel="noopener">your plan and API allowance</a> before testing the connection.</p>
 
     <h4>Guided In-App Setup (Recommended)</h4>
     <p>BisonNotes AI includes a step-by-step onboarding wizard that walks you through the entire process in about 2 minutes:</p>
@@ -486,7 +498,7 @@
           <li>AI Settings: Tap Mistral AI (look for the orange "Free" badge), then "Configure" &rarr; "Set Up Free Account"</li>
         </ul>
       </li>
-      <li><strong>Create account</strong> &mdash; The wizard opens console.mistral.ai in an in-app browser. Sign up with email and verify your phone number.</li>
+      <li><strong>Create account</strong> &mdash; The wizard opens console.mistral.ai in an in-app browser. Sign in and choose a workspace with API access.</li>
       <li><strong>Generate API key</strong> &mdash; The wizard opens the API keys page. Create a key named "BisonNotes" and copy it.</li>
       <li><strong>Paste &amp; validate</strong> &mdash; Paste your key (or use the clipboard button), then test the connection.</li>
       <li><strong>Done!</strong> &mdash; The wizard auto-configures Mistral Large 4 for summaries, Voxtral Mini for transcription, and enables speaker diarization.</li>
@@ -501,7 +513,7 @@
 
     <h4>Transcription</h4>
     <ul>
-      <li><strong>Voxtral Mini Transcribe</strong> — $0.003/min with optional speaker diarization</li>
+      <li><strong>Voxtral Mini Transcribe</strong> — Optional speaker diarization</li>
       <li>Supports MP3, MP4, M4A, WAV, FLAC, OGG, WebM</li>
       <li>Automatic language detection or explicit language code</li>
       <li>Files over 24MB automatically chunked</li>
@@ -514,7 +526,7 @@
       <li>Enter API key, select model, test connection.</li>
       <li>For transcription: Setup &rarr; Transcription Settings &rarr; select "Mistral AI".</li>
     </ol>
-    <p><strong>Best for:</strong> Free cloud AI with fast summaries and affordable transcription with speaker diarization</p>
+    <p><strong>Best for:</strong> Cloud summaries and transcription with speaker labels</p>
   </div>
 </details>
 
@@ -603,7 +615,7 @@
 <h3>Available Engines</h3>
 <ul>
   <li><strong>On Device (Parakeet)</strong> — Default. Free, private, works offline. Requires model download.</li>
-  <li><strong>Mistral AI</strong> — Voxtral Mini with optional speaker diarization. Free tier available; $0.003/min on paid tiers.</li>
+  <li><strong>Mistral AI</strong> — Voxtral Mini with optional speaker diarization.</li>
   <li><strong>Whisper (Local Server)</strong> — Your own Whisper server (REST API or Wyoming protocol).</li>
 </ul>
 
@@ -613,7 +625,7 @@
     <thead><tr><th>Engine</th><th>Type</th><th>Speakers</th><th>Cost</th></tr></thead>
     <tbody>
       <tr><td><strong>On-Device (Parakeet)</strong></td><td>Local</td><td>Optional Local Speaker Labels after completed audio</td><td>Free (Default)</td></tr>
-      <tr><td><strong>Mistral AI</strong> <span class="bn-badge bn-b-free">Free Tier</span></td><td>Cloud</td><td>Yes</td><td>Free tier included; paid tiers for higher limits (~$0.003/min transcription)</td></tr>
+      <tr><td><strong>Mistral AI</strong></td><td>Cloud</td><td>Yes</td><td>Requires Mistral API access</td></tr>
       <tr><td><strong>Whisper (local)</strong></td><td>Local</td><td>No</td><td>Free</td></tr>
     </tbody>
   </table>

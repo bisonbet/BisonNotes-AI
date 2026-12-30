@@ -156,6 +156,20 @@ Before a native Mac beta or cutover candidate, also archive the native app:
 xcodebuild archive -project "BisonNotes AI/BisonNotes AI.xcodeproj" -scheme "BisonNotes AI macOS" -destination 'generic/platform=macOS' -archivePath /private/tmp/BisonNotes-Native-Mac.xcarchive ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS=x86_64
 ```
 
+### Cloud summary models in 3.1
+
+- Upgrade an existing installation with a [replaced model](features.md#cloud-summary-model-changes-in-31)
+  active. Confirm both names in **Summary model updated**, dismiss it, and
+  relaunch. The notice should stay dismissed. Repeat with an inactive provider
+  and confirm its saved model changes silently.
+- Check an unchanged Medium 3.5 or Flash-Lite selection and a fresh installation.
+  Neither should show a migration notice. Verify that the transcription engine
+  stays unchanged during upgrades.
+- With authorized API access, run **Test Connection** and summarize a long
+  synthetic transcript using each available model. Check the summary, tasks,
+  and reminders. Verify Hydrogen hides temperature and output controls and
+  Flash-Lite exposes both. Record model access or quota errors separately.
+
 ## Native macOS Phase 3 Exit Gate
 
 Use a signed native build. The Phase 3 gate is complete only when the automated checks are green and every interaction below has been exercised. Record results in `docs/macos-phase-3-exit-report.md`.

@@ -86,7 +86,7 @@ Transcription.
 
 ### Mistral AI transcription
 
-- About $0.003 per minute of audio.
+- Requires Mistral API access. Check your plan before uploading recordings.
 - Detects the language automatically, or you can set a language code (`en`,
   `fr`, `es`).
 - Accepts MP3, MP4, M4A, WAV, FLAC, OGG, and WebM. Files over 24 MB or about
@@ -113,6 +113,31 @@ Google Calendar.
 | **Google AI Studio** | Gemini 4 Hydrogen (default), Gemini 3.5 Flash-Lite | API key, internet |
 | **Compatible API** | Any OpenAI-compatible chat-completions server (Nebius, Groq, LiteLLM, a llama.cpp server) | Endpoint, usually an API key |
 | **Ollama** | A local Ollama server, on native macOS only | Ollama running on the Mac |
+
+### Cloud summary model changes in 3.1
+
+On upgrade, BisonNotes updates saved selections for both providers. If your
+active summary model changes, **Summary model updated** shows the old and new
+names. Select **Dismiss** to clear the notice permanently. To choose another
+model, open **Setup › AI Settings** and configure the provider.
+
+| Previous selection | Replacement |
+| --- | --- |
+| Gemini 3.7 Flash or Gemini 3 Flash Preview | Gemini 4 Hydrogen |
+| Gemini 3.1 Flash-Lite Preview | Gemini 3.5 Flash-Lite |
+| Mistral Large (25.12) | Mistral Large 4 |
+| Mistral Small 4 (26.03) | Mistral 5 Flash (preview) |
+| Mistral Medium (25.08) or Magistral Medium (25.09) | Mistral Medium 3.5 |
+
+If you used Mistral’s previous default without saving a selection, you move
+to Medium 3.5. New Mistral setups start with Large 4. Existing Medium 3.5
+and Gemini 3.5 Flash-Lite selections stay in place. Inactive providers
+update silently. This update leaves your transcription engine unchanged.
+
+Hydrogen uses Google’s sampling defaults and allows up to 65,536 output
+tokens, including thinking. Its settings hide the temperature and output
+controls. Flash-Lite keeps both controls. BisonNotes splits long Mistral
+transcripts into chunks of up to 128,000 tokens.
 
 ### On Device AI models
 
@@ -148,11 +173,12 @@ limit. For empty or repetitive replies, review the model and prompt before
 retrying. Cancelling a request cannot undo processing already performed by a
 provider.
 
-### Mistral AI free tier
+### Mistral AI setup
 
-Mistral's free Experiment tier needs no credit card. The in-app setup wizard
-walks you through creating an account and an API key in about two minutes. See
-the [Mistral AI free setup guide](mistral-free-setup.md).
+Mistral’s Free mode lets you create a key but excludes API usage. Check
+[Mistral’s usage limits](https://docs.mistral.ai/admin/billing-usage/usage-limits)
+and follow the [setup guide](mistral-free-setup.md) to enable cloud summaries
+or transcription.
 
 ### Summary options
 

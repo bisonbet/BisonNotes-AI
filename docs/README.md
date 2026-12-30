@@ -12,8 +12,9 @@ the testing and evidence documents below are still authoritative for those.
 - [User guides](user-guide/README.md): one complete guide per app release,
   which in-app Help opens for the installed version, plus the publishing
   process and the website's redirect setup.
+- [Cloud summary model changes in 3.1](features.md#cloud-summary-model-changes-in-31) lists replacements and explains the upgrade notice.
 - [Release history](release-history.md): highlights by release.
-- [Mistral AI free setup](mistral-free-setup.md).
+- [Mistral AI setup](mistral-free-setup.md).
 
 ## Development and release
 

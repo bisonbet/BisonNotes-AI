@@ -35,6 +35,10 @@ choose them.
   On supported iPhones and iPads, a manually started summary can continue in
   the background if the system grants GPU access. If work pauses, reopen the
   app and it resumes when the device is cool.
+- **Choose a cloud summary model.** Google AI Studio now defaults to Gemini 4
+  Hydrogen. New Mistral setups use Large 4, with 5 Flash (preview) and Medium
+  3.5 also available. If an upgrade changes your active model, a one-time
+  notice shows [which model replaced it](docs/features.md#cloud-summary-model-changes-in-31).
 - **Check a compatible model’s limits.** Compatible API settings show reported
   context and output limits, reasoning support, and the source of those values.
 
@@ -82,7 +86,7 @@ See the [3.1 guide](https://www.bisonnetworking.com/bisonnotes-ai-v3-1/) for set
 | [Features and usage](docs/features.md) | Recording, transcription engines, speaker labels, AI engines, beta features, importing, iCloud sync, and archiving |
 | [App Store user guide](https://www.bisonnetworking.com/bisonnotes-ai/) | The complete guide for the current release ([sources and older versions](docs/user-guide/README.md)) |
 | [Release history](docs/release-history.md) | What changed in each release |
-| [Mistral AI free setup](docs/mistral-free-setup.md) | Free cloud transcription and summaries with no credit card |
+| [Mistral AI setup](docs/mistral-free-setup.md) | API access, model selection, transcription, and troubleshooting |
 | [Development](docs/development.md) | Requirements, build and test, architecture, and configuration |
 | [Testing regimen](docs/testing-regimen.md) | Release validation |
 | [Accessibility](docs/accessibility-matrix.md) | Accessibility support by feature |
